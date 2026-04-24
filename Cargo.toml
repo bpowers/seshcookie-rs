@@ -1,0 +1,13 @@
+[package]
+name = "seshcookie"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Bobby Powers <bobbypowers@gmail.com>"]
+description = "Stateless, encrypted, type-safe session cookies for Rust web applications."
+license = "MIT"
+readme = "README.md"
+keywords = ["session", "cookie", "encryption", "http", "middleware"]
+categories = ["web-programming", "cryptography"]
+
+[dependencies]
