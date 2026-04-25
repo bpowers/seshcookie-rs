@@ -1,5 +1,7 @@
 //! Cookie codec: base64url(no-pad) over AEAD(envelope(payload)).
 //!
+//! pattern: Functional Core
+//!
 //! This module is the single composition unit Phase 3's `SessionService` will
 //! call on the request and response paths. It is intentionally thin — three
 //! steps in each direction with no logic of its own — so the surface area that

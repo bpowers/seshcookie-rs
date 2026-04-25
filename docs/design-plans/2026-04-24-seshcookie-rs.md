@@ -17,7 +17,7 @@ Per-request state lives behind an `Arc<tokio::sync::Mutex<SessionState<T>>>` ins
 ### seshcookie-rs.AC1: Encrypt/decrypt round-trip
 - **seshcookie-rs.AC1.1 Success:** A payload inserted via `session.insert(t).await` on one request is readable via `session.get().await == Some(t.clone())` on a subsequent request replaying the cookie, for any `T: Serialize + DeserializeOwned + Clone + PartialEq`.
 - **seshcookie-rs.AC1.2 Success:** Round-trip preserves complex shapes: structs with nested types, `Vec<_>` fields, `Option<_>` fields, enum variants.
-- **seshcookie-rs.AC1.3 Edge:** A payload serializing to 3.5 KB of JSON round-trips correctly and produces a cookie value under the 4 KB browser cap.
+- **seshcookie-rs.AC1.3 Edge:** A payload serializing to ~3 KB of JSON round-trips correctly and produces a cookie value under the 4 KB browser cap.
 - **seshcookie-rs.AC1.4 Failure:** A single-byte flip anywhere in ciphertext, tag, or nonce causes AEAD authentication failure; handler sees `None`; no panic propagates.
 
 ### seshcookie-rs.AC2: Server-side expiry

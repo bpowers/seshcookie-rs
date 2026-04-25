@@ -1,5 +1,7 @@
 //! Layer-1 plaintext format for sealed session cookies.
 //!
+//! pattern: Functional Core
+//!
 //! This module is part of the Functional Core: it performs pure data
 //! transformation between a `(SystemTime, payload_json)` pair and the
 //! authenticated plaintext bytes the AEAD layer seals. There is no I/O, no

@@ -1,10 +1,11 @@
 //! ChaCha20-Poly1305 AEAD primitives with HKDF-SHA256 key derivation.
 //!
-//! This module is part of the Imperative Shell only insofar as it consumes
-//! caller-supplied randomness for nonces; the algorithmic core (HKDF expand, AEAD
-//! seal, AEAD open) is pure data transformation. There are no I/O calls, no
-//! wall-clock reads, and no global state. Higher layers compose these primitives
-//! with the envelope codec to produce cookie values.
+//! pattern: Functional Core
+//!
+//! The caller-supplied `rng` parameter in `seal` makes the randomness source
+//! explicit and injected, keeping the module's logic pure data transformation
+//! with no global state, no I/O, and no wall-clock reads. Higher layers compose
+//! these primitives with the envelope codec to produce cookie values.
 //!
 //! ## Wire layout
 //!
@@ -83,6 +84,13 @@ pub(crate) fn seal(key: &DerivedKey, rng: &dyn SecureRandom, plaintext: &[u8]) -
     rng.fill(&mut nonce_bytes)
         .expect("OS RNG must succeed; failure indicates an unrecoverable system fault");
 
+    // Two allocations: one for the seal buffer (plaintext copy that grows by
+    // the 16-byte tag), one for the final nonce||ciphertext||tag output.
+    // A single-allocation form would prepend the nonce inside the seal buffer
+    // and use an offset nonce-position trick with seal_in_place_append_tag,
+    // but ring's API does not support sealing a sub-slice in-place. The cost
+    // is one extra Vec per call; for the cookie-per-response use case this is
+    // negligible, and keeping the code straightforward is preferable.
     let mut sealed_payload: Vec<u8> = plaintext.to_vec();
     let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
     key.sealing

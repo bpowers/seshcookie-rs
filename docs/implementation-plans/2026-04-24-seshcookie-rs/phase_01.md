@@ -19,7 +19,7 @@ This phase implements and tests:
 ### seshcookie-rs.AC1: Encrypt/decrypt round-trip
 - **seshcookie-rs.AC1.1 Success:** A payload inserted via `session.insert(t).await` on one request is readable via `session.get().await == Some(t.clone())` on a subsequent request replaying the cookie, for any `T: Serialize + DeserializeOwned + Clone + PartialEq`.
 - **seshcookie-rs.AC1.2 Success:** Round-trip preserves complex shapes: structs with nested types, `Vec<_>` fields, `Option<_>` fields, enum variants.
-- **seshcookie-rs.AC1.3 Edge:** A payload serializing to 3.5 KB of JSON round-trips correctly and produces a cookie value under the 4 KB browser cap.
+- **seshcookie-rs.AC1.3 Edge:** A payload serializing to ~3 KB of JSON round-trips correctly and produces a cookie value under the 4 KB browser cap.
 - **seshcookie-rs.AC1.4 Failure:** A single-byte flip anywhere in ciphertext, tag, or nonce causes AEAD authentication failure; handler sees `None`; no panic propagates.
 
 ### seshcookie-rs.AC2: Server-side expiry (envelope-level portion)
@@ -624,7 +624,7 @@ mod tests {
   - `let (t, bytes, idx) = decode_cookie(&[k], &cookie).unwrap();`
   - Assert `t == issued_at` (exact `SystemTime` equality), `idx == 0`, and `serde_json::from_slice::<TestPayload>(&bytes).unwrap() == payload`.
 - **seshcookie-rs.AC1.2:** Same as above but using the `TestPayload` with deeply-nested `Inner` and a variety of `Role` enum variants (`Role::Admin`, `Role::Member(n)`, `Role::Guest`). Verify round-trip preserves all variants and nested shapes.
-- **seshcookie-rs.AC1.3:** Build a payload whose `serde_json::to_vec` output is approximately 3.5 KB (e.g., `roles: vec![Role::Member(n); 420]` or a long padded string). Encode; assert `cookie.len() < 4096` (4 KB browser cap). Decode; assert the round-tripped payload equals the original.
+- **seshcookie-rs.AC1.3:** Build a payload whose `serde_json::to_vec` output is approximately ~3 KB (e.g., `roles: vec![Role::Member(n); 420]` or a long padded string). Encode; assert `cookie.len() < 4096` (4 KB browser cap). Decode; assert the round-tripped payload equals the original.
 - **seshcookie-rs.AC1.4:** Encode a cookie, then iterate each byte position of the base64 decoded bytes: flip one bit, re-encode to base64, call `decode_cookie` — assert `None` for every flip. No panics. (This is the whole-cookie-level analogue of the AEAD-level tamper test in Task 3; it must pass even on bit flips in what would be the nonce, the ciphertext, or the tag.)
 - **seshcookie-rs.AC4.2:** Two keys `P, O` from distinct IKMs. Seal with `O` via `encode_cookie(&DerivedKey::derive(O_ikm), ...)`. `decode_cookie(&[P, O], &cookie)` → `Some((t, bytes, 1))`.
 - **seshcookie-rs.AC4.6:** Three keys `P, O1, O2`. Seal with `O2`. `decode_cookie(&[P, O1, O2], &cookie)` → `Some((_, _, 2))`.

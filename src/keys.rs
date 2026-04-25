@@ -1,5 +1,7 @@
 //! Session key validation and HKDF derivation parameters.
 //!
+//! pattern: Functional Core
+//!
 //! This module is part of the Functional Core: it performs pure input validation on
 //! caller-supplied keying material and exposes constants used by the AEAD layer in
 //! later phases. No I/O, randomness, or wall-clock reads occur here.
@@ -30,7 +32,7 @@ pub(crate) const HKDF_INFO: &[u8] = b"seshcookie-rs v1 ChaCha20-Poly1305 session
 /// cookies are always sealed under the primary. Fallbacks let operators rotate secrets
 /// without invalidating sessions issued under the previous primary.
 ///
-/// Construction always validates each secret against [`MIN_KEY_BYTES`]. Once
+/// Construction always validates each secret against the 16-byte minimum. Once
 /// constructed, a `SessionKeys` value cannot hold an invalid secret, so the AEAD layer
 /// can derive without re-checking.
 ///
@@ -48,7 +50,7 @@ impl SessionKeys {
     /// # Errors
     ///
     /// Returns [`BuildError::EmptyKey`] if `primary` is empty, or
-    /// [`BuildError::ShortKey`] if its length is below [`MIN_KEY_BYTES`] (16 bytes).
+    /// [`BuildError::ShortKey`] if its length is below 16 bytes.
     pub fn new(primary: &[u8]) -> Result<Self, BuildError> {
         validate_ikm(primary)?;
         Ok(Self {

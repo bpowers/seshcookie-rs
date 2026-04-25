@@ -1,5 +1,7 @@
 //! Error types surfaced to callers when constructing crate primitives.
 //!
+//! pattern: Functional Core
+//!
 //! This module is part of the Functional Core: it contains pure type definitions
 //! and `Display` implementations only, with no I/O or runtime side effects.
 
