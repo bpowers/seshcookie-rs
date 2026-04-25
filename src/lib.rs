@@ -5,6 +5,7 @@ mod codec;
 mod envelope;
 pub mod error;
 mod keys;
+mod state;
 
 pub use error::BuildError;
 pub use keys::SessionKeys;
