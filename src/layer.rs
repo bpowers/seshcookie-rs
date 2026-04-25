@@ -76,6 +76,22 @@ impl<T> Clone for SessionLayer<T> {
     }
 }
 
+/// Debug prints the cookie name, path, and domain from the config. The RNG
+/// and key material are deliberately omitted — they are sensitive and not
+/// useful for diagnostics.
+impl<T> std::fmt::Debug for SessionLayer<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cfg = &self.inner.config;
+        let mut s = f.debug_struct("SessionLayer");
+        s.field("cookie_name", &cfg.cookie_name);
+        s.field("path", &cfg.path);
+        if let Some(d) = &cfg.domain {
+            s.field("domain", d);
+        }
+        s.finish_non_exhaustive()
+    }
+}
+
 impl<T> SessionLayer<T> {
     /// Build a new layer from a validated key list and a config.
     ///
@@ -185,7 +201,43 @@ impl<S: Clone, T> Clone for SessionService<S, T> {
     }
 }
 
-/// Extract the configured cookie value from all `Cookie` headers on a request.
+/// Debug prints the same config fields as [`SessionLayer`]. The inner service
+/// is excluded because it rarely implements `Debug` in practice and is not
+/// useful for session-layer diagnostics.
+impl<S, T> std::fmt::Debug for SessionService<S, T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let cfg = &self.layer.config;
+        let mut s = f.debug_struct("SessionService");
+        s.field("cookie_name", &cfg.cookie_name);
+        s.field("path", &cfg.path);
+        if let Some(d) = &cfg.domain {
+            s.field("domain", d);
+        }
+        s.finish_non_exhaustive()
+    }
+}
+
+/// Maximum accepted cookie value length in bytes. Cookie values longer than
+/// this are rejected before base64 decoding, preventing a malicious client
+/// from forcing large allocations multiplied by the number of rotation keys.
+/// The 4 KB design ceiling plus 2x headroom gives 8 KB. Payloads exceeding
+/// this cap should use a different crate with server-side session storage.
+const MAX_COOKIE_VALUE_BYTES: usize = 8192;
+
+/// Outcome of scanning `Cookie` headers for a session cookie.
+#[derive(Debug, PartialEq)]
+enum CookieLookup {
+    /// The configured cookie name was not found in any `Cookie` header.
+    NotFound,
+    /// The cookie was found and its value is within the size limit.
+    Found(String),
+    /// The cookie was found but its value exceeded [`MAX_COOKIE_VALUE_BYTES`].
+    /// Treated as a malformed cookie: the caller emits a delete to clean up
+    /// the oversized cookie from the browser, and the handler sees `None`.
+    Oversized,
+}
+
+/// Scan all `Cookie` headers for the configured session cookie.
 ///
 /// Handles two RFC 6265 edge cases simultaneously:
 ///
@@ -194,20 +246,25 @@ impl<S: Clone, T> Clone for SessionService<S, T> {
 /// - Multiple `Cookie` headers on the same request — `HeaderMap::get_all`
 ///   yields every entry; each is scanned in order.
 ///
-/// Returns the first match across all headers. Malformed individual cookies
-/// are silently skipped: a single bad sibling cookie never prevents a
-/// well-formed session cookie from being found.
-fn extract_session_cookie_value(headers: &http::HeaderMap, cookie_name: &str) -> Option<String> {
+/// Returns the first match across all headers. Cookie values exceeding
+/// [`MAX_COOKIE_VALUE_BYTES`] return [`CookieLookup::Oversized`] so the
+/// caller can emit a delete. Malformed individual sibling cookies are
+/// silently skipped.
+fn extract_session_cookie_value(headers: &http::HeaderMap, cookie_name: &str) -> CookieLookup {
     for hval in headers.get_all(http::header::COOKIE) {
         let Ok(s) = hval.to_str() else { continue };
-        for parsed in cookie::Cookie::split_parse(s.to_string()) {
+        for parsed in cookie::Cookie::split_parse(s) {
             let Ok(c) = parsed else { continue };
             if c.name() == cookie_name {
-                return Some(c.value().to_string());
+                let value = c.value();
+                if value.len() > MAX_COOKIE_VALUE_BYTES {
+                    return CookieLookup::Oversized;
+                }
+                return CookieLookup::Found(value.to_string());
             }
         }
     }
-    None
+    CookieLookup::NotFound
 }
 
 /// Build the `Set-Cookie` for a normal session set.
@@ -273,10 +330,20 @@ where
             let (mut parts, body) = req.into_parts();
 
             // --- request path -------------------------------------------------
-            let cookie_value =
-                extract_session_cookie_value(&parts.headers, &layer.config.cookie_name);
+            let lookup = extract_session_cookie_value(&parts.headers, &layer.config.cookie_name);
 
-            let decoded: Option<DecodedCookie<T>> = cookie_value.as_deref().and_then(|v| {
+            // A cookie was present (even if oversized or malformed) when the
+            // name appeared in the headers. The oversized case is flagged here
+            // to avoid any decoding work while still ensuring a cleanup delete
+            // is emitted on the response.
+            let had_incoming_cookie = !matches!(lookup, CookieLookup::NotFound);
+
+            let cookie_value_str: Option<String> = match lookup {
+                CookieLookup::Found(v) => Some(v),
+                _ => None,
+            };
+
+            let decoded: Option<DecodedCookie<T>> = cookie_value_str.as_deref().and_then(|v| {
                 let (issued_at, payload_json, key_idx) = codec::decode_cookie(&layer.keys, v)?;
                 let payload: T = serde_json::from_slice(&payload_json).ok()?;
                 // Reconstruct the layer-1 plaintext from the decoded `issued_at`
@@ -292,7 +359,6 @@ where
                 })
             });
 
-            let had_incoming_cookie = cookie_value.is_some();
             let malformed_cookie_present = had_incoming_cookie && decoded.is_none();
 
             let state = SessionState::from_decrypt(decoded, layer.config.max_age, now);
@@ -413,7 +479,7 @@ mod tests {
     fn extract_finds_session_in_multi_cookie_header_seshcookie_rs_ac6_6() {
         let headers = headers_with_cookies(&["a=1; session=FIRST; b=2"]);
         let got = extract_session_cookie_value(&headers, "session");
-        assert_eq!(got.as_deref(), Some("FIRST"));
+        assert_eq!(got, CookieLookup::Found("FIRST".into()));
     }
 
     /// seshcookie-rs.AC6.7: RFC 6265 permits multiple `Cookie` headers on a
@@ -424,25 +490,25 @@ mod tests {
     fn extract_scans_multiple_cookie_headers_seshcookie_rs_ac6_7() {
         let headers = headers_with_cookies(&["a=1", "session=SECOND; b=2"]);
         let got = extract_session_cookie_value(&headers, "session");
-        assert_eq!(got.as_deref(), Some("SECOND"));
+        assert_eq!(got, CookieLookup::Found("SECOND".into()));
     }
 
     /// When the configured cookie name is not present, the helper returns
-    /// `None`. Sibling cookies that exist but do not match the configured
+    /// `NotFound`. Sibling cookies that exist but do not match the configured
     /// name must not leak through as a false positive.
     #[test]
-    fn extract_returns_none_when_session_cookie_absent() {
+    fn extract_returns_not_found_when_session_cookie_absent() {
         let headers = headers_with_cookies(&["a=1; b=2"]);
         let got = extract_session_cookie_value(&headers, "session");
-        assert!(got.is_none(), "no session cookie present, got {got:?}");
+        assert_eq!(got, CookieLookup::NotFound, "no session cookie present");
     }
 
-    /// A request with no `Cookie` header at all yields `None`.
+    /// A request with no `Cookie` header at all yields `NotFound`.
     #[test]
-    fn extract_returns_none_when_no_cookie_header() {
+    fn extract_returns_not_found_when_no_cookie_header() {
         let headers = HeaderMap::new();
         let got = extract_session_cookie_value(&headers, "session");
-        assert!(got.is_none());
+        assert_eq!(got, CookieLookup::NotFound);
     }
 
     /// Multiple session-named cookies spread across two `Cookie` headers:
@@ -453,7 +519,7 @@ mod tests {
     fn extract_returns_first_match_across_headers() {
         let headers = headers_with_cookies(&["session=ONE", "session=TWO"]);
         let got = extract_session_cookie_value(&headers, "session");
-        assert_eq!(got.as_deref(), Some("ONE"));
+        assert_eq!(got, CookieLookup::Found("ONE".into()));
     }
 
     /// A header containing a non-ASCII byte fails `HeaderValue::to_str`; the
@@ -472,7 +538,26 @@ mod tests {
             HeaderValue::from_static("session=GOOD"),
         );
         let got = extract_session_cookie_value(&headers, "session");
-        assert_eq!(got.as_deref(), Some("GOOD"));
+        assert_eq!(got, CookieLookup::Found("GOOD".into()));
+    }
+
+    /// A cookie value exceeding MAX_COOKIE_VALUE_BYTES returns `Oversized`
+    /// so the caller can emit a delete without any base64-decode work.
+    #[test]
+    fn extract_returns_oversized_for_large_cookie_value() {
+        let value = "A".repeat(MAX_COOKIE_VALUE_BYTES + 1);
+        let headers = headers_with_cookies(&[&format!("session={value}")]);
+        let got = extract_session_cookie_value(&headers, "session");
+        assert_eq!(got, CookieLookup::Oversized);
+    }
+
+    /// A cookie value at exactly MAX_COOKIE_VALUE_BYTES is accepted.
+    #[test]
+    fn extract_accepts_cookie_value_at_exact_cap() {
+        let value = "A".repeat(MAX_COOKIE_VALUE_BYTES);
+        let headers = headers_with_cookies(&[&format!("session={value}")]);
+        let got = extract_session_cookie_value(&headers, "session");
+        assert_eq!(got, CookieLookup::Found(value));
     }
 
     // --- build_set_cookie -----------------------------------------------------
@@ -600,6 +685,75 @@ mod tests {
         assert!(
             rendered.contains("Domain=x.test"),
             "delete must reflect configured Domain; got: {rendered}"
+        );
+    }
+
+    // --- Debug impls for SessionLayer and SessionService ----------------------
+
+    /// `SessionLayer` implements `Debug`. The output must include the cookie
+    /// name and path from the config, and must omit key material and RNG.
+    #[test]
+    fn session_layer_debug_includes_config_fields() {
+        use crate::keys::SessionKeys;
+        let keys = SessionKeys::new(b"debug-test-ikm-with-32-bytes!!!!").expect("valid key");
+        let config = SessionConfig::default()
+            .cookie_name("my_session")
+            .path("/app");
+        let layer: SessionLayer<u32> = SessionLayer::new(keys, config).expect("layer builds");
+        let debug = format!("{layer:?}");
+        assert!(
+            debug.contains("my_session"),
+            "Debug must show cookie_name; got: {debug}"
+        );
+        assert!(debug.contains("/app"), "Debug must show path; got: {debug}");
+        assert!(
+            !debug.contains("keys"),
+            "Debug must not expose key material; got: {debug}"
+        );
+        assert!(
+            !debug.contains("rng"),
+            "Debug must not expose RNG; got: {debug}"
+        );
+    }
+
+    /// `SessionLayer` Debug output includes the domain when one is configured.
+    #[test]
+    fn session_layer_debug_includes_domain_when_set() {
+        use crate::keys::SessionKeys;
+        let keys = SessionKeys::new(b"debug-test-ikm-with-32-bytes!!!!").expect("valid key");
+        let config = SessionConfig::default().domain("example.com");
+        let layer: SessionLayer<u32> = SessionLayer::new(keys, config).expect("layer builds");
+        let debug = format!("{layer:?}");
+        assert!(
+            debug.contains("example.com"),
+            "Debug must show domain; got: {debug}"
+        );
+    }
+
+    /// `SessionService` implements `Debug` and its output reflects the same
+    /// config fields as `SessionLayer`.
+    #[test]
+    fn session_service_debug_includes_config_fields() {
+        use crate::keys::SessionKeys;
+        let keys = SessionKeys::new(b"debug-test-ikm-with-32-bytes!!!!").expect("valid key");
+        let config = SessionConfig::default()
+            .cookie_name("svc_session")
+            .path("/svc")
+            .domain("svc.test");
+        let layer: SessionLayer<u32> = SessionLayer::new(keys, config).expect("layer builds");
+        let inner = tower::service_fn(|_req: Request<()>| async {
+            Ok::<_, std::convert::Infallible>(Response::builder().body(()).unwrap())
+        });
+        let svc = layer.layer(inner);
+        let debug = format!("{svc:?}");
+        assert!(
+            debug.contains("svc_session"),
+            "Debug must show cookie_name; got: {debug}"
+        );
+        assert!(debug.contains("/svc"), "Debug must show path; got: {debug}");
+        assert!(
+            debug.contains("svc.test"),
+            "Debug must show domain; got: {debug}"
         );
     }
 }
@@ -1333,38 +1487,64 @@ mod integration_tests {
         assert_eq!(cookie_max_age_secs(&emitted), Some(0));
     }
 
-    /// seshcookie-rs.AC2.4: a browser-supplied cookie with a long `Max-Age`
-    /// in *its* attributes does not extend the server-side session. The
-    /// `cookie::Cookie::parse` API exercised on the request side never reads
-    /// attributes off the request — `max_age()` is `None`, `expires()` is
-    /// `None`, `path()` is `None` etc. — because RFC 6265 cookies only carry
-    /// name/value across the wire from client to server.
+    /// seshcookie-rs.AC2.4: a browser that appends `; Max-Age=99999` to its
+    /// `Cookie` request header cannot extend the server-side session lifetime.
+    /// The middleware ignores that token entirely — it appears as a sibling
+    /// cookie named "Max-Age" with value "99999", not as the session-level
+    /// `Max-Age` directive. Session validity is governed solely by the
+    /// authenticated `issued_at` inside the encrypted cookie value.
     ///
-    /// Concretely: a valid request-side `Cookie` header parses with no
-    /// attributes regardless of what the response-side `Set-Cookie` originally
-    /// carried, so any "extension" the browser tries to claim is invisible to
-    /// the server. Authority is the authenticated `issued_at`, verified by
-    /// AC2.1 and AC2.2 above.
-    #[test]
-    fn http_level_browser_long_max_age_does_not_extend_seshcookie_rs_ac2_4() {
-        // A browser would have sent `Cookie: session=VAL; Max-Age=99999`
-        // believing this extends validity. RFC 6265 says request-side cookies
-        // carry only name/value pairs; the `Max-Age` token is just another
-        // anonymous cookie. `cookie::Cookie::parse` never returns
-        // attributes from a parsed request-side cookie because there are
-        // none on the wire.
-        let parsed = cookie::Cookie::parse("session=VAL").expect("parses");
+    /// This test builds an expired cookie, attaches a browser-injected
+    /// `; Max-Age=99999` suffix, sends it through the middleware, and confirms
+    /// the session is still rejected and a cookie-delete is emitted.
+    #[tokio::test]
+    async fn http_level_browser_long_max_age_does_not_extend_seshcookie_rs_ac2_4() {
+        // Cookie issued at t0, but we advance the clock past max_age so the
+        // session is expired from the server's perspective.
+        let issued_at = t0();
+        let now = issued_at + Duration::from_secs(24 * 3_600 + 1);
+        let layer = default_user_layer(now);
+        let cookie_value = encode_cookie_value(&layer, 0, &sample_user(), issued_at);
+
+        // A browser might send the cookie value followed by `; Max-Age=99999`
+        // believing this overrides the server's expiry. From RFC 6265 §4.2.1
+        // the server-side parsing of `Cookie:` treats this as a second
+        // name/value pair (`Max-Age` = `99999`), not a directive.
+        let req = Request::builder()
+            .header(
+                http::header::COOKIE,
+                format!("session={cookie_value}; Max-Age=99999"),
+            )
+            .body(())
+            .expect("request builds");
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            req,
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
         assert!(
-            parsed.max_age().is_none(),
-            "request-side cookies never carry Max-Age"
+            snap.payload.is_none(),
+            "expired session must be rejected regardless of browser-injected Max-Age"
         );
-        assert!(
-            parsed.expires().is_none(),
-            "request-side cookies never carry Expires"
-        );
-        assert!(
-            parsed.path().is_none(),
-            "request-side cookies never carry Path"
+        // The middleware should emit a cookie-delete to clean up the stale
+        // browser cookie, not refresh it.
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "");
+        assert_eq!(
+            cookie_max_age_secs(&emitted),
+            Some(0),
+            "must emit cookie-delete, not a refresh"
         );
     }
 
@@ -2027,5 +2207,248 @@ mod integration_tests {
             "must be a cookie-delete, not a refresh"
         );
         assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+    }
+
+    // ---------------------------------------------------------------------
+    // oversized cookie DoS guard (Important #3)
+    // ---------------------------------------------------------------------
+
+    /// A cookie value that exceeds MAX_COOKIE_VALUE_BYTES is treated as absent.
+    /// Handler sees None; a delete is emitted to clean up the browser state.
+    /// This prevents a malicious client from triggering large allocations
+    /// (base64-decoded buffer multiplied by keys.len()) before AEAD rejection.
+    #[tokio::test]
+    async fn http_level_oversized_cookie_treated_as_absent_emits_delete() {
+        let layer = default_user_layer(t0());
+
+        // Build a cookie value that exceeds the cap. We use 64 KB of 'A'
+        // characters — valid base64 characters, so the rejection must happen
+        // before any base64 decode, not because of a decode error.
+        let oversized: String = "A".repeat(65536);
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &oversized),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
+        assert!(
+            snap.payload.is_none(),
+            "oversized cookie must surface as None to the handler"
+        );
+        // A delete must be emitted (same shape as the malformed-cookie tests).
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "");
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+    }
+
+    // ---------------------------------------------------------------------
+    // SessionService::clone (Minor #3)
+    // ---------------------------------------------------------------------
+
+    /// `SessionService` implements `Clone`. Two independently-cloned services
+    /// must both be independently usable via `oneshot`.
+    #[tokio::test]
+    async fn session_service_clone_is_independently_usable() {
+        let layer = default_user_layer(t0());
+        let inner = tower::service_fn(|req: Request<()>| async move {
+            // Read-only; just confirm the extension is present.
+            let _ = req
+                .extensions()
+                .get::<Arc<Mutex<SessionState<User>>>>()
+                .expect("extensions must contain SessionState");
+            Ok::<_, Infallible>(Response::builder().body(()).unwrap())
+        });
+        let svc = layer.layer(inner);
+        let svc2 = svc.clone();
+
+        // Drive both clones; neither should error.
+        svc.oneshot(request_no_cookie())
+            .await
+            .expect("first clone must handle request");
+        svc2.oneshot(request_no_cookie())
+            .await
+            .expect("second clone must handle request");
+    }
+
+    // ---------------------------------------------------------------------
+    // Two-layer coexistence (Important #1, Phase 3 completion checklist)
+    // ---------------------------------------------------------------------
+
+    /// Second payload type used by the two-layer coexistence test. Deliberately
+    /// different from `User` so the `Extensions` TypeId key is distinct.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct Account {
+        account_id: u64,
+        email: String,
+    }
+
+    fn sample_account() -> Account {
+        Account {
+            account_id: 7,
+            email: "test@example.com".into(),
+        }
+    }
+
+    /// Two `SessionLayer`s with distinct payload types and distinct cookie names
+    /// must coexist on the same service stack without interference. This test
+    /// stacks `SessionLayer<Account>` (cookie "a") above `SessionLayer<User>`
+    /// (cookie "b"), mutates the "a" session, and asserts that:
+    ///
+    /// - Round 1 (write "a"): the emitted `Set-Cookie` is for cookie "a"; the
+    ///   "b" layer emits nothing.
+    /// - Round 2 (read both): replaying the "a" cookie surfaces the Account
+    ///   payload; "b" is still absent (no "b" cookie was ever sent).
+    /// - Mutation of the "a" session did not leak into or corrupt the "b" state.
+    ///
+    /// This confirms the design property: `Extensions` keys by
+    /// `TypeId<Arc<Mutex<SessionState<T>>>>`, so two layers with distinct `T`s
+    /// insert and read from distinct slots even when running on the same request.
+    #[tokio::test]
+    async fn http_level_two_session_layers_coexist_without_interference() {
+        // Layers share the same IKM for simplicity; cookie names differ.
+        let keys_a = SessionKeys::new(IKM_PRIMARY).expect("valid");
+        let config_a = SessionConfig::default().cookie_name("a").secure(false);
+        let layer_a: SessionLayer<Account> = make_layer(keys_a, config_a, t0());
+
+        let keys_b = SessionKeys::new(IKM_FALLBACK_1).expect("valid");
+        let config_b = SessionConfig::default().cookie_name("b").secure(false);
+        let layer_b: SessionLayer<User> = make_layer(keys_b, config_b, t0());
+
+        // ---- Round 1: write an Account session via the "a" layer ----------------
+        // The inner handler mutates the Account state; User state is untouched.
+        let inner = tower::service_fn(|req: Request<()>| async move {
+            // Write Account.
+            if let Some(state_a) = req
+                .extensions()
+                .get::<Arc<Mutex<SessionState<Account>>>>()
+                .cloned()
+            {
+                let mut g = state_a.lock().await;
+                g.payload = Some(sample_account());
+                g.mutated = true;
+            }
+            // User state should be None (no "b" cookie sent).
+            if let Some(state_b) = req
+                .extensions()
+                .get::<Arc<Mutex<SessionState<User>>>>()
+                .cloned()
+            {
+                let g = state_b.lock().await;
+                assert!(
+                    g.payload.is_none(),
+                    "User state must be None when no 'b' cookie is present"
+                );
+            }
+            Ok::<_, Infallible>(Response::builder().body(()).unwrap())
+        });
+
+        // Stack: request comes in → layer_a → layer_b → inner.
+        // `layer_a.layer(layer_b.layer(inner))` means layer_a runs outermost.
+        let inner_svc = layer_b.layer(inner);
+        let svc = layer_a.clone().layer(inner_svc);
+
+        let resp1 = svc
+            .oneshot(request_no_cookie())
+            .await
+            .expect("round 1 infallible");
+
+        // Collect Set-Cookie headers; the "a" layer should have emitted exactly one.
+        let set_cookies = set_cookie_headers(&resp1);
+        assert_eq!(
+            set_cookies.len(),
+            1,
+            "only the 'a' layer should emit a Set-Cookie on round 1; got: {set_cookies:?}"
+        );
+        let emitted_cookie: cookie::Cookie<'static> = {
+            let s = set_cookies.into_iter().next().unwrap();
+            let leaked: &'static str = Box::leak(s.into_boxed_str());
+            cookie::Cookie::parse(leaked).expect("round-1 Set-Cookie must parse")
+        };
+        assert_eq!(
+            emitted_cookie.name(),
+            "a",
+            "emitted cookie must be for the 'a' layer"
+        );
+        let a_cookie_value = emitted_cookie.value().to_string();
+
+        // ---- Round 2: replay the "a" cookie; assert "b" state is unaffected -----
+        // Send only the "a" cookie; "b" layer should still see None.
+        let observed_account: Arc<Mutex<Option<Account>>> = Arc::new(Mutex::new(None));
+        let observed_user: Arc<Mutex<Option<Option<User>>>> = Arc::new(Mutex::new(None));
+        let obs_acc = Arc::clone(&observed_account);
+        let obs_usr = Arc::clone(&observed_user);
+
+        let inner2 = tower::service_fn(move |req: Request<()>| {
+            let obs_acc = Arc::clone(&obs_acc);
+            let obs_usr = Arc::clone(&obs_usr);
+            async move {
+                if let Some(state_a) = req
+                    .extensions()
+                    .get::<Arc<Mutex<SessionState<Account>>>>()
+                    .cloned()
+                {
+                    let g = state_a.lock().await;
+                    *obs_acc.lock().await = g.payload.clone();
+                }
+                if let Some(state_b) = req
+                    .extensions()
+                    .get::<Arc<Mutex<SessionState<User>>>>()
+                    .cloned()
+                {
+                    let g = state_b.lock().await;
+                    *obs_usr.lock().await = Some(g.payload.clone());
+                }
+                Ok::<_, Infallible>(Response::builder().body(()).unwrap())
+            }
+        });
+
+        let keys_a2 = SessionKeys::new(IKM_PRIMARY).expect("valid");
+        let config_a2 = SessionConfig::default().cookie_name("a").secure(false);
+        let layer_a2: SessionLayer<Account> = make_layer(keys_a2, config_a2, t0());
+
+        let keys_b2 = SessionKeys::new(IKM_FALLBACK_1).expect("valid");
+        let config_b2 = SessionConfig::default().cookie_name("b").secure(false);
+        let layer_b2: SessionLayer<User> = make_layer(keys_b2, config_b2, t0());
+
+        let inner_svc2 = layer_b2.layer(inner2);
+        let svc2 = layer_a2.layer(inner_svc2);
+
+        let req2 = Request::builder()
+            .header(http::header::COOKIE, format!("a={a_cookie_value}"))
+            .body(())
+            .expect("round-2 request builds");
+
+        let resp2 = svc2.oneshot(req2).await.expect("round 2 infallible");
+
+        // The "a" layer decrypted the Account payload successfully.
+        assert_eq!(
+            *observed_account.lock().await,
+            Some(sample_account()),
+            "round 2 must surface the Account written in round 1"
+        );
+        // The "b" layer saw no "b" cookie, so User is still None.
+        assert_eq!(
+            *observed_user.lock().await,
+            Some(None),
+            "User state must remain None — 'b' cookie was never sent"
+        );
+
+        // Round 2 is read-only for "a" (payload unchanged) and no "b" cookie
+        // was ever sent, so no Set-Cookie should be emitted.
+        let set_cookies2 = set_cookie_headers(&resp2);
+        assert!(
+            set_cookies2.is_empty(),
+            "read-only round 2 must emit zero Set-Cookie headers; got: {set_cookies2:?}"
+        );
     }
 }

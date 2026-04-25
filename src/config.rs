@@ -13,6 +13,15 @@ use std::time::Duration;
 
 pub use cookie::SameSite;
 
+/// Returns `true` if every byte in `s` is a valid HTTP header value byte
+/// (visible ASCII 0x20..=0x7E or horizontal tab 0x09). This is the same
+/// predicate `http::HeaderValue::try_from` uses internally; checking here at
+/// setter time ensures the string will survive `HeaderValue::try_from` on
+/// the response path without panicking.
+fn is_valid_header_value_str(s: &str) -> bool {
+    s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+}
+
 /// Cookie-policy configuration for a [`crate::SessionLayer`].
 ///
 /// Construct a value via [`SessionConfig::default()`] and apply builder setters:
@@ -69,24 +78,56 @@ impl Default for SessionConfig {
 
 impl SessionConfig {
     /// Set the cookie name. Default: `"session"`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `name` contains any byte that would be rejected by
+    /// `http::HeaderValue` (control characters, non-ASCII, NUL). Cookie names
+    /// appear verbatim in `Set-Cookie` response headers; an invalid byte would
+    /// cause a panic on every request rather than here at setup time.
     #[must_use]
     pub fn cookie_name(mut self, name: impl Into<String>) -> Self {
-        self.cookie_name = name.into();
+        let name = name.into();
+        assert!(
+            is_valid_header_value_str(&name),
+            "seshcookie: cookie_name must contain only printable ASCII or tab; got {name:?}"
+        );
+        self.cookie_name = name;
         self
     }
 
     /// Set the cookie `Path` attribute. Default: `"/"`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `path` contains any byte that would be rejected by
+    /// `http::HeaderValue` (control characters, non-ASCII, NUL).
     #[must_use]
     pub fn path(mut self, path: impl Into<String>) -> Self {
-        self.path = path.into();
+        let path = path.into();
+        assert!(
+            is_valid_header_value_str(&path),
+            "seshcookie: path must contain only printable ASCII or tab; got {path:?}"
+        );
+        self.path = path;
         self
     }
 
     /// Set the cookie `Domain` attribute. Pass a host (e.g., `"example.com"`).
     /// Default: `None` (host-scoped).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `domain` contains any byte that would be rejected by
+    /// `http::HeaderValue` (control characters, non-ASCII, NUL).
     #[must_use]
     pub fn domain(mut self, domain: impl Into<String>) -> Self {
-        self.domain = Some(domain.into());
+        let domain = domain.into();
+        assert!(
+            is_valid_header_value_str(&domain),
+            "seshcookie: domain must contain only printable ASCII or tab; got {domain:?}"
+        );
+        self.domain = Some(domain);
         self
     }
 
@@ -335,6 +376,47 @@ mod tests {
     fn no_domain_is_noop_when_already_none() {
         let c = SessionConfig::default().no_domain();
         assert_eq!(c.domain_ref(), None);
+    }
+
+    // --- setter validation (panic on control chars) --------------------------------
+
+    /// `cookie_name` rejects a newline injection attempt. The panic protects
+    /// the response path's `HeaderValue::try_from` from a guaranteed panic on
+    /// every request.
+    #[test]
+    #[should_panic(expected = "seshcookie: cookie_name must contain only printable ASCII or tab")]
+    fn cookie_name_with_newline_panics() {
+        let _ = SessionConfig::default().cookie_name("bad\nname");
+    }
+
+    /// `cookie_name` rejects a NUL byte.
+    #[test]
+    #[should_panic(expected = "seshcookie: cookie_name must contain only printable ASCII or tab")]
+    fn cookie_name_with_nul_panics() {
+        let _ = SessionConfig::default().cookie_name("bad\x00name");
+    }
+
+    /// `path` rejects a CR/LF header-injection attempt. An attacker-controlled
+    /// `path` containing `\r\n` would let them inject arbitrary response
+    /// headers.
+    #[test]
+    #[should_panic(expected = "seshcookie: path must contain only printable ASCII or tab")]
+    fn path_with_crlf_panics() {
+        let _ = SessionConfig::default().path("/api\r\nattacker=evil");
+    }
+
+    /// `path` rejects a plain newline.
+    #[test]
+    #[should_panic(expected = "seshcookie: path must contain only printable ASCII or tab")]
+    fn path_with_newline_panics() {
+        let _ = SessionConfig::default().path("/api\nattacker=evil");
+    }
+
+    /// `domain` rejects a newline injection attempt.
+    #[test]
+    #[should_panic(expected = "seshcookie: domain must contain only printable ASCII or tab")]
+    fn domain_with_newline_panics() {
+        let _ = SessionConfig::default().domain("evil\ndomain");
     }
 
     // --- Derived traits ------------------------------------------------------------
