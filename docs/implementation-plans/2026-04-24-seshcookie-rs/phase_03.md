@@ -24,7 +24,7 @@ This phase implements and completes:
 ### seshcookie-rs.AC1: Encrypt/decrypt round-trip (HTTP level)
 - **seshcookie-rs.AC1.1 Success:** A payload inserted via `session.insert(t).await` on one request is readable via `session.get().await == Some(t.clone())` on a subsequent request replaying the cookie, for any `T: Serialize + DeserializeOwned + Clone + PartialEq`. *(HTTP-level verification; the handle methods themselves land in Phase 4. Phase 3 verifies the cookie-value round-trip through a `service_fn` handler that directly reads and writes via the `Arc<Mutex<SessionState<T>>>` stored in extensions.)*
 - **seshcookie-rs.AC1.2 Success:** Round-trip preserves complex shapes: structs with nested types, `Vec<_>` fields, `Option<_>` fields, enum variants.
-- **seshcookie-rs.AC1.3 Edge:** A payload serializing to 3.5 KB of JSON round-trips correctly and produces a cookie value under the 4 KB browser cap.
+- **seshcookie-rs.AC1.3 Edge:** A payload serializing to ~3 KB of JSON round-trips correctly and produces a cookie value under the 4 KB browser cap.
 - **seshcookie-rs.AC1.4 Failure:** A single-byte flip anywhere in ciphertext, tag, or nonce causes AEAD authentication failure; handler sees `None`; no panic propagates.
 
 ### seshcookie-rs.AC2: Server-side expiry (HTTP level)
@@ -789,7 +789,7 @@ mod integration_tests {
   - **Round 1:** request without cookie. Handler: `state.lock().await.payload = Some(User { id: 1, name: "a".into() })`. Assert response has exactly one `Set-Cookie` header; extract the cookie value from it.
   - **Round 2:** request carrying the returned cookie. Handler: read `state.lock().await.payload` and assert `== Some(User { id: 1, name: "a".into() })`. Assert response has **zero** `Set-Cookie` headers (AC3.1 — read-only).
 - **`http_level_complex_payload_roundtrip_seshcookie_rs_ac1_2`:** Same pattern but `User` replaced by a complex type with nested struct, `Vec<_>`, `Option<_>`, and enum variants. Verify full-fidelity round-trip through the cookie.
-- **`http_level_35kb_payload_cookie_under_4kb_seshcookie_rs_ac1_3`:** Build a payload whose `serde_json` output is ~3.5 KB. Encode via the same round-1-then-round-2 pattern. Assert the emitted `Set-Cookie` value (the `name=value` portion only) is under 4096 bytes. Round-trip yields the same payload.
+- **`http_level_large_payload_cookie_under_4kb_seshcookie_rs_ac1_3`:** Build a payload whose `serde_json` output is ~3 KB. Encode via the same round-1-then-round-2 pattern. Assert the emitted `Set-Cookie` value (the `name=value` portion only) is under 4096 bytes. Round-trip yields the same payload.
 
 **Tampered cookie (AC1.4):**
 
