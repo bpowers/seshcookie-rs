@@ -52,7 +52,6 @@ impl DerivedKey {
     /// and the version-bound [`HKDF_INFO`] string. The salt provides domain
     /// separation; the info parameter binds the derived key to this crate's
     /// wire-format version and AEAD choice.
-    #[allow(dead_code)] // Wired into the non-test compile graph by `SessionLayer::new` in Phase 3.
     pub(crate) fn derive(ikm: &[u8]) -> Self {
         let salt_digest = digest::digest(&digest::SHA256, HKDF_SALT_CONTEXT);
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, salt_digest.as_ref());

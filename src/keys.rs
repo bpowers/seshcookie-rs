@@ -108,7 +108,6 @@ impl SessionKeys {
     /// Borrowed iterator over IKM bytes in trial order: primary first, then each
     /// fallback in insertion order. Used by the AEAD layer to derive `LessSafeKey`
     /// instances and by `try_decrypt` to walk keys in priority order.
-    #[allow(dead_code)] // Consumed by the AEAD module added in Task 3.
     pub(crate) fn ikm_in_order(&self) -> impl Iterator<Item = &[u8]> {
         std::iter::once(self.primary.as_slice()).chain(self.fallbacks.iter().map(Vec::as_slice))
     }

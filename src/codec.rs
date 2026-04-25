@@ -42,7 +42,14 @@ use crate::envelope;
 /// `payload_json` is supplied as bytes — the caller is responsible for
 /// `serde_json::to_vec`-ing the typed payload. This keeps `codec` agnostic of
 /// the payload type and avoids re-encoding inside this layer.
-#[allow(dead_code)] // Wired into the non-test compile graph by `SessionService` in Phase 3.
+///
+/// The Tower service in [`crate::layer`] does not call this helper directly:
+/// because the response-path emission flow already has the layer-1 plaintext
+/// in hand from [`crate::state::should_rewrite`], it composes `aead::seal` +
+/// base64 inline rather than re-building the envelope. This helper remains
+/// part of the codec surface for tests and for any future caller that needs
+/// the full encode pipeline as one call.
+#[allow(dead_code)] // Used by codec tests; the layer composes seal + base64 inline.
 pub(crate) fn encode_cookie(
     key: &DerivedKey,
     rng: &dyn SecureRandom,
@@ -74,7 +81,6 @@ pub(crate) fn encode_cookie(
 /// deserialization failures (seshcookie-rs.AC6.5) are surfaced one layer up,
 /// because the bytes themselves did decrypt and are syntactically valid
 /// cookie content.
-#[allow(dead_code)] // Wired into the non-test compile graph by `SessionService` in Phase 3.
 pub(crate) fn decode_cookie(
     keys: &[DerivedKey],
     cookie_value: &str,

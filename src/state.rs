@@ -67,7 +67,6 @@ pub(crate) struct SessionState<T> {
 ///
 /// `Debug` is implemented manually so the `payload` field never renders in
 /// trace logs.
-#[allow(dead_code)] // Constructed by Phase 3's request path; tests build it directly.
 pub(crate) struct DecodedCookie<T> {
     pub(crate) payload: T,
     pub(crate) issued_at: SystemTime,
@@ -105,7 +104,6 @@ impl<T> std::fmt::Debug for DecodedCookie<T> {
 /// Outcome of `should_rewrite`. Phase 3's `SessionService` response path
 /// maps each variant to a concrete `Set-Cookie` header (or the absence
 /// thereof).
-#[allow(dead_code)] // Variant fields are read by Phase 3's response path; tests pattern-match locally.
 #[derive(Debug)]
 pub(crate) enum RewriteAction {
     /// Do nothing — no `Set-Cookie` header.
@@ -127,7 +125,6 @@ impl<T> SessionState<T> {
     /// `issued_at` field carries `now` as a placeholder; `should_rewrite`
     /// substitutes its own `now` when computing the candidate plaintext for
     /// a brand-new session.
-    #[allow(dead_code)] // Wired into the non-test compile graph by Phase 3's request path.
     pub(crate) fn new_empty(now: SystemTime) -> Self {
         Self {
             payload: None,
@@ -158,7 +155,6 @@ impl<T> SessionState<T> {
     /// The expiry check uses `checked_add` on the issued-at timestamp so that
     /// a `max_age` so large it would overflow `SystemTime` is treated as
     /// "effectively no expiry" (no panic, no premature rejection).
-    #[allow(dead_code)] // Wired into the non-test compile graph by Phase 3's request path.
     pub(crate) fn from_decrypt(
         decoded: Option<DecodedCookie<T>>,
         max_age: Duration,
@@ -267,7 +263,6 @@ pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// exactly the boundary, the session is still valid (consistent with
 /// [`SessionState::from_decrypt`]) and refresh does not fire (a session
 /// exactly at the threshold is "unchanged enough" to skip the rewrite).
-#[allow(dead_code)] // Wired into the non-test compile graph by Phase 3's `SessionService`.
 pub(crate) fn should_rewrite<T>(
     state: &SessionState<T>,
     max_age: Duration,
