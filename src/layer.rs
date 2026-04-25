@@ -143,6 +143,33 @@ impl<T> SessionLayer<T> {
             _phantom: PhantomData,
         })
     }
+
+    /// Encode a payload as a cookie value under this layer's primary key.
+    ///
+    /// This helper exists so external integration tests can construct
+    /// cookie values without re-implementing the seal pipeline. It is
+    /// `#[doc(hidden)]` and is reached through the `__testing` module — it
+    /// is **not** part of the public API contract and may change at any
+    /// point without a SemVer bump. Application code must never call this.
+    ///
+    /// `issued_at` is the wall-clock time embedded inside the AEAD
+    /// plaintext. Production callers obtain it from the layer's clock; in
+    /// tests, `SystemTime::now()` is the natural choice and keeps the
+    /// resulting cookies non-expired against the default 24h `max_age`.
+    #[doc(hidden)]
+    pub fn __testing_encode_cookie(&self, payload: &T, issued_at: SystemTime) -> String
+    where
+        T: serde::Serialize,
+    {
+        let payload_json =
+            serde_json::to_vec(payload).expect("test payload must be JSON-serializable");
+        crate::codec::encode_cookie(
+            &self.inner.keys[0],
+            &*self.inner.rng,
+            issued_at,
+            &payload_json,
+        )
+    }
 }
 
 #[cfg(test)]
