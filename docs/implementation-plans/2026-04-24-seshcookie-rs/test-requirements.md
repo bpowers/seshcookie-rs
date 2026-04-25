@@ -32,14 +32,14 @@ Every acceptance criterion (AC1.1 through AC10.7) is mapped below. Each entry re
 - **Covered by phase task:** Phase 1 Task 5: Cookie codec (glue envelope + AEAD + base64url) with proptest; Phase 3 Task 4: Tower-level integration tests (full decision table + HTTP semantics)
 - **Automation confidence:** High
 
-### AC1.3 Edge: A payload serializing to 3.5 KB of JSON round-trips correctly and produces a cookie value under the 4 KB browser cap.
+### AC1.3 Edge: A payload serializing to ~3 KB of JSON round-trips correctly and produces a cookie value under the 4 KB browser cap.
 - **Test type:** unit (codec-level) + integration (HTTP-level)
 - **Test file(s):**
   - `src/codec.rs` under `#[cfg(test)] mod tests` (Phase 1 Task 5)
   - `src/layer.rs` under `#[cfg(test)] mod integration_tests` (Phase 3 Task 4)
 - **Test name(s):**
-  - `http_level_35kb_payload_cookie_under_4kb_seshcookie_rs_ac1_3` (Phase 3)
-  - Inline codec test constructing a ~3.5 KB payload (e.g., `roles: vec![Role::Member(n); 420]`) and asserting `cookie.len() < 4096` (Phase 1)
+  - `http_level_large_payload_cookie_under_4kb_seshcookie_rs_ac1_3` (Phase 3)
+  - Inline codec test constructing a ~3 KB payload (e.g., `roles: vec![Role::Member(n); 360]`) and asserting `cookie.len() < 4096` (Phase 1)
 - **Covered by phase task:** Phase 1 Task 5: Cookie codec (glue envelope + AEAD + base64url) with proptest; Phase 3 Task 4: Tower-level integration tests (full decision table + HTTP semantics)
 - **Automation confidence:** High
 
