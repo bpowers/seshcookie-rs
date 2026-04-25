@@ -13,12 +13,14 @@ use std::time::Duration;
 
 pub use cookie::SameSite;
 
-/// Returns `true` if every byte in `s` is a valid HTTP header value byte
-/// (visible ASCII 0x20..=0x7E or horizontal tab 0x09). This is the same
-/// predicate `http::HeaderValue::try_from` uses internally; checking here at
-/// setter time ensures the string will survive `HeaderValue::try_from` on
-/// the response path without panicking.
-fn is_valid_header_value_str(s: &str) -> bool {
+/// Returns `true` if every byte in `s` is safe for use in a cookie attribute
+/// value: visible ASCII (0x20..=0x7E) or horizontal tab (0x09).
+///
+/// This is stricter than `http::HeaderValue::try_from`, which additionally
+/// accepts opaque high-bit bytes (0x80-0xFF). The stricter check is intentional:
+/// cookie attribute values are US-ASCII per RFC 6265, so high-bit bytes and
+/// DEL (0x7F) are always rejected.
+fn is_safe_cookie_attribute_byte(s: &str) -> bool {
     s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
 }
 
@@ -81,15 +83,15 @@ impl SessionConfig {
     ///
     /// # Panics
     ///
-    /// Panics if `name` contains any byte that would be rejected by
-    /// `http::HeaderValue` (control characters, non-ASCII, NUL). Cookie names
-    /// appear verbatim in `Set-Cookie` response headers; an invalid byte would
-    /// cause a panic on every request rather than here at setup time.
+    /// Panics if `name` contains any byte outside visible ASCII (0x20-0x7E) or
+    /// horizontal tab — i.e., control characters, DEL, high-bit bytes, or NUL.
+    /// Cookie names appear verbatim in `Set-Cookie` response headers; catching
+    /// invalid bytes here at setup time prevents a panic on every request.
     #[must_use]
     pub fn cookie_name(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
         assert!(
-            is_valid_header_value_str(&name),
+            is_safe_cookie_attribute_byte(&name),
             "seshcookie: cookie_name must contain only printable ASCII or tab; got {name:?}"
         );
         self.cookie_name = name;
@@ -100,13 +102,13 @@ impl SessionConfig {
     ///
     /// # Panics
     ///
-    /// Panics if `path` contains any byte that would be rejected by
-    /// `http::HeaderValue` (control characters, non-ASCII, NUL).
+    /// Panics if `path` contains any byte outside visible ASCII (0x20-0x7E) or
+    /// horizontal tab — i.e., control characters, DEL, high-bit bytes, or NUL.
     #[must_use]
     pub fn path(mut self, path: impl Into<String>) -> Self {
         let path = path.into();
         assert!(
-            is_valid_header_value_str(&path),
+            is_safe_cookie_attribute_byte(&path),
             "seshcookie: path must contain only printable ASCII or tab; got {path:?}"
         );
         self.path = path;
@@ -118,13 +120,13 @@ impl SessionConfig {
     ///
     /// # Panics
     ///
-    /// Panics if `domain` contains any byte that would be rejected by
-    /// `http::HeaderValue` (control characters, non-ASCII, NUL).
+    /// Panics if `domain` contains any byte outside visible ASCII (0x20-0x7E) or
+    /// horizontal tab — i.e., control characters, DEL, high-bit bytes, or NUL.
     #[must_use]
     pub fn domain(mut self, domain: impl Into<String>) -> Self {
         let domain = domain.into();
         assert!(
-            is_valid_header_value_str(&domain),
+            is_safe_cookie_attribute_byte(&domain),
             "seshcookie: domain must contain only printable ASCII or tab; got {domain:?}"
         );
         self.domain = Some(domain);
