@@ -40,7 +40,6 @@ const MIN_SEALED_LEN: usize = NONCE_LEN + TAG_LEN;
 /// `seal_in_place_append_tag` and `open_in_place`; rotation requires both
 /// directions, so `LessSafeKey` (rather than the direction-restricted
 /// `SealingKey`/`OpeningKey`) is the correct choice.
-#[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
 pub(crate) struct DerivedKey {
     sealing: aead::LessSafeKey,
 }
@@ -52,7 +51,7 @@ impl DerivedKey {
     /// and the version-bound [`HKDF_INFO`] string. The salt provides domain
     /// separation; the info parameter binds the derived key to this crate's
     /// wire-format version and AEAD choice.
-    #[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
+    #[allow(dead_code)] // Wired into the non-test compile graph by `SessionLayer::new` in Phase 3.
     pub(crate) fn derive(ikm: &[u8]) -> Self {
         let salt_digest = digest::digest(&digest::SHA256, HKDF_SALT_CONTEXT);
         let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, salt_digest.as_ref());
@@ -79,7 +78,6 @@ impl DerivedKey {
 /// Panics only on RNG failure (an OS RNG initialization error, which `ring`
 /// surfaces as `Unspecified`); ChaCha20-Poly1305 sealing itself cannot fail for
 /// a well-formed key and a 12-byte nonce.
-#[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
 pub(crate) fn seal(key: &DerivedKey, rng: &dyn SecureRandom, plaintext: &[u8]) -> Vec<u8> {
     let mut nonce_bytes = [0u8; NONCE_LEN];
     rng.fill(&mut nonce_bytes)
@@ -109,7 +107,6 @@ pub(crate) fn seal(key: &DerivedKey, rng: &dyn SecureRandom, plaintext: &[u8]) -
 /// Each key attempt allocates a fresh decryption buffer because `ring`'s
 /// `open_in_place` mutates its input. Typical deployments carry 0–2 fallback
 /// keys, so the bounded copy cost is acceptable.
-#[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
 pub(crate) fn try_decrypt(keys: &[DerivedKey], payload: &[u8]) -> Option<(Vec<u8>, usize)> {
     if payload.len() < MIN_SEALED_LEN {
         return None;

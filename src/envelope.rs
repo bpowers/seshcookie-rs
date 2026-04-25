@@ -25,12 +25,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Layer-1 plaintext format version. Bumping this byte is the sole way to
 /// evolve the authenticated envelope format.
-#[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
 pub(crate) const FORMAT_VERSION: u8 = 1;
 
 /// Length of the envelope header in bytes: 1-byte version plus 8-byte
 /// little-endian `i64` issued-at-seconds.
-#[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
 pub(crate) const HEADER_LEN: usize = 9;
 
 /// Errors returned by [`decode_envelope`] when the input bytes do not match
@@ -38,7 +36,6 @@ pub(crate) const HEADER_LEN: usize = 9;
 /// crate; Phase 3 maps them to "session payload absent" without surfacing an
 /// HTTP-level error.
 #[derive(Debug, PartialEq, Eq)]
-#[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
 pub(crate) enum EnvelopeError {
     /// Input was shorter than [`HEADER_LEN`] bytes — there is not enough data
     /// to decode even the version + issued-at header.
@@ -65,7 +62,6 @@ pub(crate) enum EnvelopeError {
 /// In production all `issued_at` values come from `SystemTime::now()` or a
 /// recent test clock, so the clamping is a defensive fallback rather than an
 /// observable behavior.
-#[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
 pub(crate) fn encode_envelope(issued_at: SystemTime, payload_json: &[u8]) -> Vec<u8> {
     let secs: i64 = match issued_at.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
@@ -98,7 +94,6 @@ pub(crate) fn encode_envelope(issued_at: SystemTime, payload_json: &[u8]) -> Vec
 ///
 /// - [`EnvelopeError::TooShort`] when `bytes.len() < HEADER_LEN`.
 /// - [`EnvelopeError::BadVersion`] when `bytes[0]` is not [`FORMAT_VERSION`].
-#[allow(dead_code)] // Wired into the non-test compile graph by `codec.rs` in Task 5.
 pub(crate) fn decode_envelope(bytes: &[u8]) -> Result<(SystemTime, Vec<u8>), EnvelopeError> {
     if bytes.len() < HEADER_LEN {
         return Err(EnvelopeError::TooShort);

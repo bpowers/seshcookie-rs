@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod aead;
+mod codec;
 mod envelope;
 pub mod error;
 mod keys;
