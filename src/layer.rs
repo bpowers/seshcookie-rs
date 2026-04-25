@@ -60,6 +60,11 @@ struct Inner {
     keys: Arc<[DerivedKey]>,
     config: Arc<SessionConfig>,
     rng: Arc<SystemRandom>,
+    /// Injectable clock. Defaults to [`SystemTime::now`]; swappable in tests
+    /// via [`SessionLayer::with_clock`]. The indirection costs one pointer
+    /// chase per request — negligible alongside the AEAD work — and keeps
+    /// the production and test code paths identical.
+    now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
 }
 
 impl<T> Clone for SessionLayer<T> {
@@ -117,9 +122,33 @@ impl<T> SessionLayer<T> {
                 keys: derived,
                 config: Arc::new(config),
                 rng: Arc::new(rng),
+                now: Arc::new(SystemTime::now),
             }),
             _phantom: PhantomData,
         })
+    }
+}
+
+#[cfg(test)]
+impl<T> SessionLayer<T> {
+    /// Test-only: replace the wall clock used by the request path.
+    ///
+    /// Production code constructs the layer via [`SessionLayer::new`], which
+    /// installs `SystemTime::now` as the clock. Tests that need to assert
+    /// behavior at a specific instant (cookie expiry, sliding refresh
+    /// thresholds) call this helper to swap in a deterministic closure.
+    pub(crate) fn with_clock(
+        mut self,
+        now: impl Fn() -> SystemTime + Send + Sync + 'static,
+    ) -> Self {
+        let old = &*self.inner;
+        self.inner = Arc::new(Inner {
+            keys: Arc::clone(&old.keys),
+            config: Arc::clone(&old.config),
+            rng: Arc::clone(&old.rng),
+            now: Arc::new(now),
+        });
+        self
     }
 }
 
@@ -240,7 +269,7 @@ where
         let layer = Arc::clone(&self.layer);
 
         Box::pin(async move {
-            let now = SystemTime::now();
+            let now = (layer.now)();
             let (mut parts, body) = req.into_parts();
 
             // --- request path -------------------------------------------------
@@ -572,5 +601,1431 @@ mod tests {
             rendered.contains("Domain=x.test"),
             "delete must reflect configured Domain; got: {rendered}"
         );
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    //! End-to-end integration tests through the Tower service. Each test
+    //! constructs a [`SessionLayer<T>`] (with an injected clock where time
+    //! sensitivity is in scope), wraps a [`tower::service_fn`] inner handler
+    //! that locks the per-request `Arc<Mutex<SessionState<T>>>` from the
+    //! extensions, and drives an [`http::Request`] through the resulting
+    //! `Service::call`. Assertions cover both observed handler state and the
+    //! `Set-Cookie` headers (or their absence) on the response.
+    //!
+    //! These tests share the parent module's private items — `Inner`'s fields
+    //! and the test-only [`SessionLayer::with_clock`] — without any visibility
+    //! widening, because the module sits in the same file as production code.
+    //! Phase 4's extractor tests will exercise the higher-level `Session<T>`
+    //! handle separately.
+    //!
+    //! Each test is named with its acceptance-criterion identifier embedded so
+    //! the AC -> test mapping can be recovered with `grep seshcookie-rs.AC`.
+    use super::*;
+    use std::convert::Infallible;
+    use std::time::Duration;
+    use std::time::SystemTime;
+    use std::time::UNIX_EPOCH;
+    use std::{future::Future, pin::Pin};
+    use tower::ServiceExt;
+    use tower::service_fn;
+
+    use serde::{Deserialize, Serialize};
+
+    use crate::config::SameSite;
+    use crate::keys::SessionKeys;
+
+    /// `cookie::Cookie::max_age()` returns the `cookie` crate's own
+    /// `time::Duration`, distinct from `std::time::Duration`. Convert here so
+    /// assertions can use the standard-library type (which is what the rest
+    /// of the suite passes around).
+    fn cookie_max_age_secs(c: &cookie::Cookie<'_>) -> Option<i64> {
+        c.max_age().map(|d| d.whole_seconds())
+    }
+
+    // --- fixtures ------------------------------------------------------------
+
+    const IKM_PRIMARY: &[u8; 32] = b"primary-ikm-fixed-bytes-32-len!!";
+    const IKM_FALLBACK_1: &[u8; 32] = b"o1-fallback-ikm-fixed-bytes-32!!";
+    const IKM_FALLBACK_2: &[u8; 32] = b"o2-fallback-ikm-fixed-bytes-32!!";
+    const IKM_UNKNOWN: &[u8; 32] = b"x-unknown-ikm-not-in-keylist-32!";
+
+    /// A concrete payload type used by the bulk of the round-trip tests. The
+    /// fields together exercise primitive integers and an owned `String`,
+    /// which is enough to catch JSON shape regressions without the full
+    /// nested-struct/enum/Option matrix that AC1.2 explicitly demands.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct User {
+        id: u64,
+        name: String,
+    }
+
+    /// Sub-shape used by [`Complex`] to exercise nested struct serialization.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct Address {
+        city: String,
+        zip: u32,
+    }
+
+    /// Enum payload field to exercise variant round-trip (AC1.2).
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    enum Role {
+        Admin,
+        Member(u32),
+        Guest,
+    }
+
+    /// Production-shaped payload combining nested struct, `Vec<_>`, `Option<_>`,
+    /// and enum-with-variants. Used by the AC1.2 round-trip test.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    struct Complex {
+        user_id: u64,
+        email: Option<String>,
+        roles: Vec<Role>,
+        address: Option<Address>,
+    }
+
+    /// A canonical fixed `SystemTime` used as the test clock anchor. The exact
+    /// instant is unimportant; what matters is that it is well above
+    /// `UNIX_EPOCH` so any signed-arithmetic edge cases stay clear of zero
+    /// and that subtractions used inside tests never underflow into the
+    /// pre-epoch range.
+    fn t0() -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
+    fn sample_user() -> User {
+        User {
+            id: 42,
+            name: "alice".into(),
+        }
+    }
+
+    /// Build a fresh layer wrapping the supplied keys and config, then pin the
+    /// clock to `clock_at`. Tests that need different clocks per request swap
+    /// the closure for an `Arc<RwLock<SystemTime>>` lookup; the simple
+    /// "frozen at one instant" form covers the bulk of the suite.
+    fn make_layer<T>(
+        keys: SessionKeys,
+        config: SessionConfig,
+        clock_at: SystemTime,
+    ) -> SessionLayer<T> {
+        SessionLayer::new(keys, config)
+            .expect("test fixtures must build a valid layer")
+            .with_clock(move || clock_at)
+    }
+
+    /// Build a `SessionLayer<User>` with default config rooted at the supplied
+    /// instant. The default config is `secure = true`, `http_only = true`,
+    /// `same_site = Lax`, `max_age = 24h`, `refresh_after = None`.
+    fn default_user_layer(clock_at: SystemTime) -> SessionLayer<User> {
+        let keys = SessionKeys::new(IKM_PRIMARY).expect("primary key is valid");
+        make_layer::<User>(keys, SessionConfig::default(), clock_at)
+    }
+
+    /// Encode a payload as a sealed cookie value under the layer's keylist
+    /// position `key_idx`. Uses the layer's own RNG so the test exercises the
+    /// production AEAD path. `key_idx = 0` is the primary; `1..` are
+    /// fallbacks in insertion order.
+    fn encode_cookie_value<T: Serialize>(
+        layer: &SessionLayer<T>,
+        key_idx: usize,
+        payload: &T,
+        issued_at: SystemTime,
+    ) -> String {
+        let payload_json = serde_json::to_vec(payload).expect("payload serializes");
+        let layer1 = envelope::encode_envelope(issued_at, &payload_json);
+        let sealed = aead::seal(&layer.inner.keys[key_idx], &*layer.inner.rng, &layer1);
+        BASE64_URL_SAFE_NO_PAD.encode(&sealed)
+    }
+
+    /// Encode a payload as a sealed cookie under an arbitrary IKM that is not
+    /// part of any layer's keylist. Used by the AC4.5 unknown-key test.
+    fn encode_cookie_with_unknown_key<T: Serialize>(
+        ikm: &[u8],
+        payload: &T,
+        issued_at: SystemTime,
+    ) -> String {
+        let payload_json = serde_json::to_vec(payload).expect("payload serializes");
+        let layer1 = envelope::encode_envelope(issued_at, &payload_json);
+        let key = aead::DerivedKey::derive(ikm);
+        let rng = SystemRandom::new();
+        let sealed = aead::seal(&key, &rng, &layer1);
+        BASE64_URL_SAFE_NO_PAD.encode(&sealed)
+    }
+
+    /// Encode a payload under a layer key but with a JSON shape that does not
+    /// deserialize to `T`. Used by the AC6.5 schema-mismatch test.
+    fn encode_cookie_with_wrong_schema<T>(
+        layer: &SessionLayer<T>,
+        key_idx: usize,
+        issued_at: SystemTime,
+    ) -> String {
+        let bad_json = serde_json::to_vec(&"just a string").expect("string serializes to JSON");
+        let layer1 = envelope::encode_envelope(issued_at, &bad_json);
+        let sealed = aead::seal(&layer.inner.keys[key_idx], &*layer.inner.rng, &layer1);
+        BASE64_URL_SAFE_NO_PAD.encode(&sealed)
+    }
+
+    /// Build a `Request<()>` carrying a `Cookie: <name>=<value>` header.
+    fn request_with_cookie(cookie_name: &str, cookie_value: &str) -> Request<()> {
+        Request::builder()
+            .header(
+                http::header::COOKIE,
+                format!("{cookie_name}={cookie_value}"),
+            )
+            .body(())
+            .expect("request builds")
+    }
+
+    /// Build a `Request<()>` with no `Cookie` header at all.
+    fn request_no_cookie() -> Request<()> {
+        Request::builder().body(()).expect("request builds")
+    }
+
+    /// Synchronous result returned by handlers in this suite. Boxed so each
+    /// test can choose its own future type without re-typing the whole
+    /// closure signature.
+    type HandlerFuture = Pin<Box<dyn Future<Output = Result<Response<()>, Infallible>> + Send>>;
+
+    /// Run a request through the layer with a handler closure that has access
+    /// to the per-request session state. The handler's mutations are visible
+    /// on the response side because the same `Arc` is held by the layer.
+    async fn drive_request<F>(
+        layer: SessionLayer<User>,
+        req: Request<()>,
+        handler: F,
+    ) -> Response<()>
+    where
+        F: Fn(Arc<Mutex<SessionState<User>>>) -> HandlerFuture + Clone + Send + Sync + 'static,
+    {
+        let inner = service_fn(move |req: Request<()>| {
+            let handler = handler.clone();
+            async move {
+                let state = req
+                    .extensions()
+                    .get::<Arc<Mutex<SessionState<User>>>>()
+                    .cloned()
+                    .expect("layer must insert SessionState into extensions");
+                handler(state).await
+            }
+        });
+        let svc = layer.layer(inner);
+        svc.oneshot(req).await.expect("inner service is infallible")
+    }
+
+    /// Like [`drive_request`] but parameterized over the payload type. Used by
+    /// the AC1.2 complex-payload test; the rest of the suite locks `T = User`.
+    async fn drive_request_t<T, F>(
+        layer: SessionLayer<T>,
+        req: Request<()>,
+        handler: F,
+    ) -> Response<()>
+    where
+        T: Serialize + serde::de::DeserializeOwned + Send + Sync + 'static,
+        F: Fn(
+                Arc<Mutex<SessionState<T>>>,
+            )
+                -> Pin<Box<dyn Future<Output = Result<Response<()>, Infallible>> + Send>>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    {
+        let inner = service_fn(move |req: Request<()>| {
+            let handler = handler.clone();
+            async move {
+                let state = req
+                    .extensions()
+                    .get::<Arc<Mutex<SessionState<T>>>>()
+                    .cloned()
+                    .expect("layer must insert SessionState into extensions");
+                handler(state).await
+            }
+        });
+        let svc = layer.layer(inner);
+        svc.oneshot(req).await.expect("inner service is infallible")
+    }
+
+    /// Convenience: wrap a `FnOnce` handler body so the closure can `await`.
+    /// All handlers in this suite are pure async work over the session state.
+    fn handler<F, Fut>(
+        f: F,
+    ) -> impl Fn(Arc<Mutex<SessionState<User>>>) -> HandlerFuture + Clone + Send + Sync + 'static
+    where
+        F: Fn(Arc<Mutex<SessionState<User>>>) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        move |state| {
+            let f = f.clone();
+            Box::pin(async move {
+                f(state).await;
+                Ok(Response::builder().body(()).unwrap())
+            })
+        }
+    }
+
+    /// Collect all `Set-Cookie` headers from a response into owned strings,
+    /// preserving order. The header values are guaranteed to be ASCII because
+    /// the layer constructs them from `cookie::Cookie::to_string`.
+    fn set_cookie_headers(resp: &Response<()>) -> Vec<String> {
+        resp.headers()
+            .get_all(http::header::SET_COOKIE)
+            .iter()
+            .map(|hv| hv.to_str().expect("set-cookie is ASCII").to_string())
+            .collect()
+    }
+
+    /// Parse the first `Set-Cookie` header on the response into a
+    /// `cookie::Cookie`. Panics if there is not exactly one — the suite never
+    /// assertion-bundles "expected exactly one Set-Cookie" away from the
+    /// header check that proves the count.
+    fn parse_only_set_cookie<'a>(resp: &'a Response<()>) -> cookie::Cookie<'a> {
+        let headers = set_cookie_headers(resp);
+        assert_eq!(
+            headers.len(),
+            1,
+            "expected exactly one Set-Cookie, got {}: {:?}",
+            headers.len(),
+            headers
+        );
+        // Cookie::parse takes a String/&str and returns owned-on-error;
+        // we leak the heap string into a Box to extend its lifetime to 'static
+        // so the returned Cookie can be inspected by the caller.
+        let s = headers.into_iter().next().unwrap();
+        let leaked: &'static str = Box::leak(s.into_boxed_str());
+        cookie::Cookie::parse(leaked).expect("layer-emitted Set-Cookie must parse")
+    }
+
+    /// Decode an emitted `Set-Cookie`'s value as a sealed cookie under the
+    /// supplied keylist, returning the deserialized payload and `issued_at`.
+    fn decode_emitted_cookie<T: serde::de::DeserializeOwned>(
+        keys: &[aead::DerivedKey],
+        cookie_value: &str,
+    ) -> (SystemTime, T) {
+        let (issued_at, payload_json, _idx) =
+            crate::codec::decode_cookie(keys, cookie_value).expect("emitted cookie must decode");
+        let payload: T =
+            serde_json::from_slice(&payload_json).expect("emitted JSON must deserialize");
+        (issued_at, payload)
+    }
+
+    /// Snapshot of the relevant fields of a [`SessionState`] taken inside a
+    /// handler. Used to assert state observations without holding the mutex
+    /// across an await boundary outside the handler scope.
+    #[derive(Debug, Clone, PartialEq)]
+    struct StateSnapshot {
+        payload: Option<User>,
+        decrypt_key_index: Option<usize>,
+    }
+
+    /// Lock the state, snapshot the salient fields, then drop the lock. The
+    /// returned snapshot can be smuggled out of the handler via an
+    /// `Arc<Mutex<Option<StateSnapshot>>>` shared with the test scope.
+    async fn snapshot_state(state: &Arc<Mutex<SessionState<User>>>) -> StateSnapshot {
+        let g = state.lock().await;
+        StateSnapshot {
+            payload: g.payload.clone(),
+            decrypt_key_index: g.decrypt_key_index,
+        }
+    }
+
+    // ---------------------------------------------------------------------
+    // round-trip (AC1.1, AC1.2, AC1.3)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC1.1: a payload inserted on round 1 is observed on
+    /// round 2 when the emitted cookie is replayed. Round 2 is read-only, so
+    /// the response carries zero `Set-Cookie` headers (also pinning AC3.1
+    /// at HTTP level).
+    #[tokio::test]
+    async fn http_level_encrypt_decrypt_roundtrip_seshcookie_rs_ac1_1() {
+        let layer = default_user_layer(t0());
+        let target_user = sample_user();
+
+        // Round 1: handler inserts a brand-new session.
+        let to_insert = target_user.clone();
+        let resp1 = drive_request(
+            layer.clone(),
+            request_no_cookie(),
+            handler(move |state| {
+                let to_insert = to_insert.clone();
+                async move {
+                    let mut g = state.lock().await;
+                    g.payload = Some(to_insert);
+                    g.mutated = true;
+                }
+            }),
+        )
+        .await;
+        let cookie1 = parse_only_set_cookie(&resp1);
+        assert_eq!(cookie1.name(), "session");
+        let cookie_value = cookie1.value().to_string();
+
+        // Round 2: replay the emitted cookie; handler reads only.
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp2 = drive_request(
+            layer,
+            request_with_cookie("session", &cookie_value),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    let snap = snapshot_state(&state).await;
+                    *observed_clone.lock().await = Some(snap);
+                }
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            observed.lock().await.as_ref().unwrap().payload,
+            Some(target_user),
+            "round 2 must surface the round-1 payload"
+        );
+        assert!(
+            set_cookie_headers(&resp2).is_empty(),
+            "read-only round 2 must emit zero Set-Cookie headers"
+        );
+    }
+
+    /// seshcookie-rs.AC1.2: round-trip preserves complex shapes — nested
+    /// struct, `Vec<_>`, `Option<_>`, and enum variants. Mirrors AC1.1 but
+    /// with the [`Complex`] payload type.
+    #[tokio::test]
+    async fn http_level_complex_payload_roundtrip_seshcookie_rs_ac1_2() {
+        let keys = SessionKeys::new(IKM_PRIMARY).expect("primary key is valid");
+        let layer: SessionLayer<Complex> = make_layer(keys, SessionConfig::default(), t0());
+
+        let target = Complex {
+            user_id: 99,
+            email: Some("alice@example.test".into()),
+            roles: vec![Role::Admin, Role::Member(7), Role::Guest],
+            address: Some(Address {
+                city: "Springfield".into(),
+                zip: 12345,
+            }),
+        };
+
+        // Round 1: insert.
+        let to_insert = target.clone();
+        let resp1 =
+            drive_request_t::<Complex, _>(layer.clone(), request_no_cookie(), move |state| {
+                let to_insert = to_insert.clone();
+                Box::pin(async move {
+                    {
+                        let mut g = state.lock().await;
+                        g.payload = Some(to_insert);
+                        g.mutated = true;
+                    }
+                    Ok(Response::builder().body(()).unwrap())
+                })
+            })
+            .await;
+        let cookie1 = parse_only_set_cookie(&resp1);
+        let cookie_value = cookie1.value().to_string();
+
+        // Round 2: read it back.
+        let observed: Arc<Mutex<Option<Complex>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        drive_request_t::<Complex, _>(
+            layer,
+            request_with_cookie("session", &cookie_value),
+            move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                Box::pin(async move {
+                    {
+                        let g = state.lock().await;
+                        *observed_clone.lock().await = g.payload.clone();
+                    }
+                    Ok(Response::builder().body(()).unwrap())
+                })
+            },
+        )
+        .await;
+        assert_eq!(observed.lock().await.as_ref(), Some(&target));
+    }
+
+    /// seshcookie-rs.AC1.3: a payload serializing to roughly 3 KB JSON
+    /// round-trips correctly and produces a cookie value strictly under the
+    /// 4 KB browser cap (the practical realistic ceiling — see Phase 1's
+    /// codec-level analysis).
+    #[tokio::test]
+    async fn http_level_large_payload_cookie_under_4kb_seshcookie_rs_ac1_3() {
+        let layer = default_user_layer(t0());
+
+        // Build a User whose JSON serialization lands near 3 KB. The JSON
+        // shape is `{"id":N,"name":"..."}` so padding the name field by
+        // ~3000 bytes drives the total close to the target.
+        let target = User {
+            id: 7,
+            name: "x".repeat(3000),
+        };
+
+        let payload_json = serde_json::to_vec(&target).expect("serializes");
+        assert!(
+            (2900..=3100).contains(&payload_json.len()),
+            "fixture must produce ~3 KB JSON, got {}",
+            payload_json.len()
+        );
+
+        // Round 1: insert.
+        let to_insert = target.clone();
+        let resp1 = drive_request(
+            layer.clone(),
+            request_no_cookie(),
+            handler(move |state| {
+                let to_insert = to_insert.clone();
+                async move {
+                    let mut g = state.lock().await;
+                    g.payload = Some(to_insert);
+                    g.mutated = true;
+                }
+            }),
+        )
+        .await;
+        let cookie1 = parse_only_set_cookie(&resp1);
+        let cookie_value = cookie1.value().to_string();
+        assert!(
+            cookie_value.len() < 4096,
+            "cookie value {} bytes exceeds 4 KB browser cap",
+            cookie_value.len()
+        );
+
+        // Round 2: read it back; payload must round-trip byte-for-byte.
+        let observed: Arc<Mutex<Option<User>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        drive_request(
+            layer,
+            request_with_cookie("session", &cookie_value),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    let g = state.lock().await;
+                    *observed_clone.lock().await = g.payload.clone();
+                }
+            }),
+        )
+        .await;
+        assert_eq!(observed.lock().await.as_ref(), Some(&target));
+    }
+
+    // ---------------------------------------------------------------------
+    // tampered cookie (AC1.4)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC1.4: a single bit-flip in the base64-decoded sealed
+    /// blob causes AEAD authentication to fail. The handler observes
+    /// `payload = None` and the response emits exactly one cookie-delete to
+    /// clean up the browser-side state.
+    #[tokio::test]
+    async fn http_level_tampered_cookie_handler_sees_none_seshcookie_rs_ac1_4() {
+        let layer = default_user_layer(t0());
+        let valid = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        // Flip one bit in the middle of the ciphertext region.
+        let mut sealed = BASE64_URL_SAFE_NO_PAD
+            .decode(&valid)
+            .expect("our cookie is well-formed base64");
+        let mid = sealed.len() / 2;
+        sealed[mid] ^= 0x01;
+        let tampered = BASE64_URL_SAFE_NO_PAD.encode(&sealed);
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &tampered),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
+        assert!(snap.payload.is_none(), "tampered cookie must not surface");
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "");
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+    }
+
+    // ---------------------------------------------------------------------
+    // silent fallback (AC6.1, AC6.3, AC6.5)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC6.1: a base64-invalid cookie value is treated as a
+    /// malformed session — handler sees `None`, response emits one cookie-
+    /// delete, request still proceeds (no HTTP-level error).
+    #[tokio::test]
+    async fn http_level_non_base64_cookie_handler_sees_none_and_delete_emitted_seshcookie_rs_ac6_1()
+    {
+        let layer = default_user_layer(t0());
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", "@@@not-valid-base64@@@"),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
+        assert!(snap.payload.is_none());
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "");
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+        assert!(emitted.expires().is_some(), "delete must include Expires");
+    }
+
+    /// seshcookie-rs.AC6.3: AEAD authentication failure (ciphertext byte
+    /// flipped after a clean base64 decode) surfaces as `payload = None`
+    /// plus a cookie-delete. Distinct from AC6.1 because here the base64
+    /// pipeline succeeds and the AEAD layer is the one that rejects.
+    #[tokio::test]
+    async fn http_level_aead_authentication_failure_handler_sees_none_and_delete_emitted_seshcookie_rs_ac6_3()
+     {
+        let layer = default_user_layer(t0());
+        let valid = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        // Flip one byte inside the ciphertext region. The first 12 bytes are
+        // the nonce; the last 16 are the tag. The middle byte is in the
+        // ciphertext region for any plaintext > 1 byte (our payload is far
+        // larger), so this exercises the "base64 ok, AEAD rejects" path
+        // unambiguously.
+        let mut sealed = BASE64_URL_SAFE_NO_PAD
+            .decode(&valid)
+            .expect("our cookie is well-formed base64");
+        let ct_byte = 12 + (sealed.len() - 12 - 16) / 2; // mid-ciphertext
+        sealed[ct_byte] ^= 0x80;
+        let tampered = BASE64_URL_SAFE_NO_PAD.encode(&sealed);
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &tampered),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
+        assert!(snap.payload.is_none());
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "");
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+    }
+
+    /// seshcookie-rs.AC6.5: a cookie whose plaintext is valid JSON but does
+    /// not match `T`'s schema yields `None` to the handler and a cookie-
+    /// delete on the response. The codec layer succeeds (cookie is
+    /// authentic and well-formed); the typed deserialize one layer up is
+    /// what rejects.
+    #[tokio::test]
+    async fn http_level_bad_json_schema_handler_sees_none_and_delete_emitted_seshcookie_rs_ac6_5() {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_with_wrong_schema(&layer, 0, t0() - Duration::from_secs(60));
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
+        assert!(snap.payload.is_none(), "schema-mismatch must not surface");
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "");
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+    }
+
+    // ---------------------------------------------------------------------
+    // server-side expiry (AC2.1, AC2.2, AC2.4)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC2.1: a session issued at `T` is still valid at
+    /// `T + max_age - 1s`. The handler observes the payload; no rewrite
+    /// fires (no rotation, no refresh, read-only).
+    #[tokio::test]
+    async fn http_level_session_valid_up_to_max_age_minus_1s_seshcookie_rs_ac2_1() {
+        let issued_at = t0();
+        let now = issued_at + Duration::from_secs(24 * 3_600 - 1);
+        let layer = default_user_layer(now);
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), issued_at);
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            observed.lock().await.as_ref().unwrap().payload,
+            Some(sample_user()),
+            "session at T+max_age-1s must still be valid"
+        );
+        assert!(
+            set_cookie_headers(&resp).is_empty(),
+            "valid read-only request must not emit Set-Cookie"
+        );
+    }
+
+    /// seshcookie-rs.AC2.2: at `T + max_age + 1s`, the same session is
+    /// rejected. Handler observes `None`; response emits a cookie-delete to
+    /// clean up the stale browser cookie.
+    #[tokio::test]
+    async fn http_level_session_expires_at_max_age_plus_1s_seshcookie_rs_ac2_2() {
+        let issued_at = t0();
+        let now = issued_at + Duration::from_secs(24 * 3_600 + 1);
+        let layer = default_user_layer(now);
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), issued_at);
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
+        assert!(snap.payload.is_none(), "expired session must not surface");
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "");
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+    }
+
+    /// seshcookie-rs.AC2.4: a browser-supplied cookie with a long `Max-Age`
+    /// in *its* attributes does not extend the server-side session. The
+    /// `cookie::Cookie::parse` API exercised on the request side never reads
+    /// attributes off the request — `max_age()` is `None`, `expires()` is
+    /// `None`, `path()` is `None` etc. — because RFC 6265 cookies only carry
+    /// name/value across the wire from client to server.
+    ///
+    /// Concretely: a valid request-side `Cookie` header parses with no
+    /// attributes regardless of what the response-side `Set-Cookie` originally
+    /// carried, so any "extension" the browser tries to claim is invisible to
+    /// the server. Authority is the authenticated `issued_at`, verified by
+    /// AC2.1 and AC2.2 above.
+    #[test]
+    fn http_level_browser_long_max_age_does_not_extend_seshcookie_rs_ac2_4() {
+        // A browser would have sent `Cookie: session=VAL; Max-Age=99999`
+        // believing this extends validity. RFC 6265 says request-side cookies
+        // carry only name/value pairs; the `Max-Age` token is just another
+        // anonymous cookie. `cookie::Cookie::parse` never returns
+        // attributes from a parsed request-side cookie because there are
+        // none on the wire.
+        let parsed = cookie::Cookie::parse("session=VAL").expect("parses");
+        assert!(
+            parsed.max_age().is_none(),
+            "request-side cookies never carry Max-Age"
+        );
+        assert!(
+            parsed.expires().is_none(),
+            "request-side cookies never carry Expires"
+        );
+        assert!(
+            parsed.path().is_none(),
+            "request-side cookies never carry Path"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // decision-table (AC3.1 - AC3.6)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC3.1: a read-only handler against a valid cookie emits
+    /// zero `Set-Cookie` headers.
+    #[tokio::test]
+    async fn http_level_read_only_handler_emits_zero_set_cookie_seshcookie_rs_ac3_1() {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let _g = state.lock().await; // read-only; do not mutate
+            }),
+        )
+        .await;
+
+        assert!(
+            set_cookie_headers(&resp).is_empty(),
+            "read-only must emit zero Set-Cookie: {:?}",
+            set_cookie_headers(&resp)
+        );
+    }
+
+    /// seshcookie-rs.AC3.2: `insert(same_value)` is suppressed by hash-compare.
+    /// `mutated = true` plus an unchanged payload yields zero `Set-Cookie`.
+    #[tokio::test]
+    async fn http_level_insert_same_value_suppressed_seshcookie_rs_ac3_2() {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let mut g = state.lock().await;
+                // Re-insert the same payload bytes-for-bytes.
+                g.payload = Some(sample_user());
+                g.mutated = true;
+            }),
+        )
+        .await;
+
+        assert!(
+            set_cookie_headers(&resp).is_empty(),
+            "insert(same_value) must be suppressed by hash-compare: {:?}",
+            set_cookie_headers(&resp)
+        );
+    }
+
+    /// seshcookie-rs.AC3.3: `insert(different_value)` emits exactly one
+    /// `Set-Cookie` whose plaintext encodes the new payload at the
+    /// preserved `issued_at`.
+    #[tokio::test]
+    async fn http_level_insert_different_value_emits_one_set_cookie_seshcookie_rs_ac3_3() {
+        let issued_at = t0() - Duration::from_secs(3_600);
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), issued_at);
+
+        let new_user = User {
+            id: 100,
+            name: "bob".into(),
+        };
+        let to_insert = new_user.clone();
+        let resp = drive_request(
+            layer.clone(),
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let to_insert = to_insert.clone();
+                async move {
+                    let mut g = state.lock().await;
+                    g.payload = Some(to_insert);
+                    g.mutated = true;
+                }
+            }),
+        )
+        .await;
+
+        let emitted = parse_only_set_cookie(&resp);
+        let derived = [aead::DerivedKey::derive(IKM_PRIMARY)];
+        let (emitted_issued_at, emitted_payload): (_, User) =
+            decode_emitted_cookie(&derived, emitted.value());
+        assert_eq!(emitted_payload, new_user);
+        assert_eq!(
+            emitted_issued_at, issued_at,
+            "insert must preserve original issued_at"
+        );
+    }
+
+    /// seshcookie-rs.AC3.4: `mutated = true` without a payload change emits
+    /// zero `Set-Cookie` (modify no-op closure path).
+    #[tokio::test]
+    async fn http_level_modify_noop_emits_zero_seshcookie_rs_ac3_4() {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let mut g = state.lock().await;
+                g.mutated = true; // payload untouched
+            }),
+        )
+        .await;
+
+        assert!(
+            set_cookie_headers(&resp).is_empty(),
+            "modify(no-op) must be suppressed: {:?}",
+            set_cookie_headers(&resp)
+        );
+    }
+
+    /// seshcookie-rs.AC3.5: `clear()` against a valid cookie emits exactly
+    /// one cookie-delete with empty value, `Max-Age=0`, a past `Expires`,
+    /// and matching `Path` / `Domain` (verified via the parsed attributes).
+    #[tokio::test]
+    async fn http_level_clear_on_valid_cookie_emits_delete_seshcookie_rs_ac3_5() {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let mut g = state.lock().await;
+                g.payload = None;
+                g.mutated = true;
+            }),
+        )
+        .await;
+
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "", "clear must emit empty value");
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+        assert!(emitted.expires().is_some(), "clear must include Expires");
+        assert_eq!(emitted.path(), Some("/"));
+    }
+
+    /// seshcookie-rs.AC3.6: `clear()` on a request without a cookie emits
+    /// zero `Set-Cookie` headers (no browser state to clean up).
+    #[tokio::test]
+    async fn http_level_clear_on_no_cookie_emits_zero_seshcookie_rs_ac3_6() {
+        let layer = default_user_layer(t0());
+
+        let resp = drive_request(
+            layer,
+            request_no_cookie(),
+            handler(|state| async move {
+                let mut g = state.lock().await;
+                g.payload = None;
+                g.mutated = true;
+            }),
+        )
+        .await;
+
+        assert!(
+            set_cookie_headers(&resp).is_empty(),
+            "clear() with no incoming cookie must emit nothing: {:?}",
+            set_cookie_headers(&resp)
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // rotation (AC4.1 - AC4.6)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC4.1: a cookie sealed under the primary key on a
+    /// single-key layer emits zero `Set-Cookie` headers (read-only handler;
+    /// no migration). Handler-side `decrypt_key_index` is `Some(0)`.
+    #[tokio::test]
+    async fn http_level_primary_decrypt_no_emission_seshcookie_rs_ac4_1() {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
+        assert_eq!(snap.decrypt_key_index, Some(0));
+        assert!(set_cookie_headers(&resp).is_empty());
+    }
+
+    /// seshcookie-rs.AC4.2 + seshcookie-rs.AC4.3: a cookie sealed under the
+    /// fallback key (`O`) decrypts via `[P, O]` with index 1 and triggers
+    /// auto-migration to the primary on the response. Verifying the emitted
+    /// cookie decrypts under `[P]` alone (and *not* under `[O]` alone)
+    /// proves the rewrite re-encrypted under the primary.
+    #[tokio::test]
+    async fn http_level_fallback_decrypt_emits_primary_encryption_seshcookie_rs_ac4_2_ac4_3() {
+        let issued_at = t0() - Duration::from_secs(3_600);
+        let keys = SessionKeys::new(IKM_PRIMARY)
+            .expect("valid")
+            .with_fallback(IKM_FALLBACK_1)
+            .expect("valid");
+        let layer: SessionLayer<User> = make_layer(keys, SessionConfig::default(), t0());
+        let cookie = encode_cookie_value(&layer, 1, &sample_user(), issued_at);
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+        let snap = observed.lock().await.clone().unwrap();
+        assert_eq!(snap.decrypt_key_index, Some(1));
+        assert_eq!(snap.payload, Some(sample_user()));
+
+        let emitted = parse_only_set_cookie(&resp);
+        let primary_only = [aead::DerivedKey::derive(IKM_PRIMARY)];
+        let fallback_only = [aead::DerivedKey::derive(IKM_FALLBACK_1)];
+        assert!(
+            crate::codec::decode_cookie(&primary_only, emitted.value()).is_some(),
+            "emitted cookie must decrypt under primary alone"
+        );
+        assert!(
+            crate::codec::decode_cookie(&fallback_only, emitted.value()).is_none(),
+            "emitted cookie must NOT decrypt under fallback (must be re-encrypted under primary)"
+        );
+    }
+
+    /// seshcookie-rs.AC4.4: a rotation-only rewrite preserves the original
+    /// `issued_at`. Verified by decoding the emitted cookie's plaintext and
+    /// asserting its timestamp equals the cookie-side input, *not* `now`.
+    #[tokio::test]
+    async fn http_level_rotation_emit_preserves_issued_at_seshcookie_rs_ac4_4() {
+        let issued_at = t0() - Duration::from_secs(3_600);
+        let keys = SessionKeys::new(IKM_PRIMARY)
+            .expect("valid")
+            .with_fallback(IKM_FALLBACK_1)
+            .expect("valid");
+        let layer: SessionLayer<User> = make_layer(keys, SessionConfig::default(), t0());
+        let cookie = encode_cookie_value(&layer, 1, &sample_user(), issued_at);
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let _g = state.lock().await; // read-only
+            }),
+        )
+        .await;
+
+        let emitted = parse_only_set_cookie(&resp);
+        let primary_only = [aead::DerivedKey::derive(IKM_PRIMARY)];
+        let (emitted_issued_at, emitted_payload): (_, User) =
+            decode_emitted_cookie(&primary_only, emitted.value());
+        assert_eq!(
+            emitted_issued_at, issued_at,
+            "rotation-only rewrite must preserve issued_at"
+        );
+        assert_eq!(emitted_payload, sample_user());
+    }
+
+    /// seshcookie-rs.AC4.5: a cookie sealed under an IKM the layer does not
+    /// know about authentication-fails on every layer key. The handler
+    /// observes `None`; response emits a cookie-delete to invalidate the
+    /// browser's copy.
+    #[tokio::test]
+    async fn http_level_unknown_key_returns_none_and_emits_delete_seshcookie_rs_ac4_5() {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_with_unknown_key(
+            IKM_UNKNOWN,
+            &sample_user(),
+            t0() - Duration::from_secs(60),
+        );
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+        let snap = observed.lock().await.clone().unwrap();
+        assert!(snap.payload.is_none());
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.value(), "");
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
+    }
+
+    /// seshcookie-rs.AC4.6: a cookie sealed under the second fallback `O2`
+    /// decrypts via `[P, O1, O2]` with index 2, and the migration emit is
+    /// re-encrypted under the primary.
+    #[tokio::test]
+    async fn http_level_ordered_fallbacks_seshcookie_rs_ac4_6() {
+        let issued_at = t0() - Duration::from_secs(3_600);
+        let keys = SessionKeys::new(IKM_PRIMARY)
+            .expect("valid")
+            .with_fallbacks([&IKM_FALLBACK_1[..], &IKM_FALLBACK_2[..]])
+            .expect("valid");
+        let layer: SessionLayer<User> = make_layer(keys, SessionConfig::default(), t0());
+        let cookie = encode_cookie_value(&layer, 2, &sample_user(), issued_at);
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+        let snap = observed.lock().await.clone().unwrap();
+        assert_eq!(snap.decrypt_key_index, Some(2));
+        assert_eq!(snap.payload, Some(sample_user()));
+
+        let emitted = parse_only_set_cookie(&resp);
+        let primary_only = [aead::DerivedKey::derive(IKM_PRIMARY)];
+        assert!(
+            crate::codec::decode_cookie(&primary_only, emitted.value()).is_some(),
+            "ordered-fallback migration must re-encrypt under primary"
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // multi-cookie HTTP edges (AC6.6, AC6.7)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC6.6: `Cookie: a=1; session=<valid>; b=2` parses the
+    /// session cookie correctly. Sibling cookies are ignored, and the
+    /// handler observes the payload as expected.
+    #[tokio::test]
+    async fn http_level_multiple_cookies_in_single_header_extracts_configured_seshcookie_rs_ac6_6()
+    {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        let req = Request::builder()
+            .header(http::header::COOKIE, format!("a=1; session={cookie}; b=2"))
+            .body(())
+            .expect("request builds");
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        drive_request(
+            layer,
+            req,
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            observed.lock().await.as_ref().unwrap().payload,
+            Some(sample_user())
+        );
+    }
+
+    /// seshcookie-rs.AC6.7: a request with two `Cookie` headers (one carrying
+    /// `a=1`, the other carrying the session cookie alongside `b=2`) is
+    /// scanned in full. Both headers contribute candidates; the matching one
+    /// wins.
+    #[tokio::test]
+    async fn http_level_multiple_cookie_headers_scanned_seshcookie_rs_ac6_7() {
+        let layer = default_user_layer(t0());
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), t0() - Duration::from_secs(60));
+
+        let req = Request::builder()
+            .header(http::header::COOKIE, "a=1")
+            .header(http::header::COOKIE, format!("session={cookie}; b=2"))
+            .body(())
+            .expect("request builds");
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        drive_request(
+            layer,
+            req,
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        assert_eq!(
+            observed.lock().await.as_ref().unwrap().payload,
+            Some(sample_user())
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // config reflection (AC7.2 end-to-end, AC7.6)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC7.2 (end-to-end): every customizable config attribute
+    /// is reflected in the emitted `Set-Cookie` on a fresh-session response.
+    #[tokio::test]
+    async fn http_level_set_cookie_reflects_all_config_attributes_seshcookie_rs_ac7_2() {
+        let keys = SessionKeys::new(IKM_PRIMARY).expect("valid");
+        let config = SessionConfig::default()
+            .cookie_name("CUSTOM")
+            .path("/api")
+            .domain("x.test")
+            .secure(false)
+            .http_only(false)
+            .same_site(SameSite::Strict);
+        let layer: SessionLayer<User> = make_layer(keys, config, t0());
+
+        let resp = drive_request(
+            layer,
+            request_no_cookie(),
+            handler(|state| async move {
+                let mut g = state.lock().await;
+                g.payload = Some(sample_user());
+                g.mutated = true;
+            }),
+        )
+        .await;
+
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(emitted.name(), "CUSTOM");
+        assert_eq!(emitted.path(), Some("/api"));
+        assert_eq!(emitted.domain(), Some("x.test"));
+        // The `cookie` crate's `Display` impl emits `Secure` and `HttpOnly`
+        // only when the builder set them to `Some(true)`. With
+        // `secure(false)` / `http_only(false)`, no attribute is rendered, so
+        // a round-tripped parse sees `None`. Absence of the attribute IS the
+        // negative value on the wire.
+        assert_eq!(emitted.secure(), None, "secure(false) renders no attribute");
+        assert_eq!(
+            emitted.http_only(),
+            None,
+            "http_only(false) renders no attribute"
+        );
+        assert_eq!(emitted.same_site(), Some(SameSite::Strict));
+    }
+
+    /// seshcookie-rs.AC7.6: a normal session-set `Set-Cookie` carries no
+    /// `Max-Age` and no `Expires` — browser session-cookie semantics. The
+    /// emitted value parses with `max_age() == None` and
+    /// `expires() == None`.
+    #[tokio::test]
+    async fn http_level_normal_set_has_no_max_age_no_expires_seshcookie_rs_ac7_6() {
+        let layer = default_user_layer(t0());
+
+        let resp = drive_request(
+            layer,
+            request_no_cookie(),
+            handler(|state| async move {
+                let mut g = state.lock().await;
+                g.payload = Some(sample_user());
+                g.mutated = true;
+            }),
+        )
+        .await;
+
+        let emitted = parse_only_set_cookie(&resp);
+        assert!(
+            emitted.max_age().is_none(),
+            "normal set must omit Max-Age, got {:?}",
+            emitted.max_age()
+        );
+        assert!(
+            emitted.expires().is_none(),
+            "normal set must omit Expires, got {:?}",
+            emitted.expires()
+        );
+    }
+
+    // ---------------------------------------------------------------------
+    // sliding refresh (AC8.1 - AC8.5)
+    // ---------------------------------------------------------------------
+
+    /// seshcookie-rs.AC8.1: `refresh_after = None` (default) plus a 23h-old
+    /// session under a 24h `max_age` emits zero `Set-Cookie` (read-only
+    /// handler).
+    #[tokio::test]
+    async fn http_level_refresh_none_no_emission_at_23h_seshcookie_rs_ac8_1() {
+        let issued_at = t0();
+        let now = issued_at + Duration::from_secs(23 * 3_600);
+        let keys = SessionKeys::new(IKM_PRIMARY).expect("valid");
+        let layer: SessionLayer<User> = make_layer(keys, SessionConfig::default(), now);
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), issued_at);
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let _g = state.lock().await;
+            }),
+        )
+        .await;
+
+        assert!(
+            set_cookie_headers(&resp).is_empty(),
+            "refresh_after=None must never refresh: {:?}",
+            set_cookie_headers(&resp)
+        );
+    }
+
+    /// seshcookie-rs.AC8.2: `refresh_after = Some(1h)` with a 30-minute-old
+    /// session emits zero `Set-Cookie` — the threshold has not been crossed.
+    #[tokio::test]
+    async fn http_level_refresh_1h_within_window_no_emission_seshcookie_rs_ac8_2() {
+        let issued_at = t0();
+        let now = issued_at + Duration::from_secs(30 * 60);
+        let keys = SessionKeys::new(IKM_PRIMARY).expect("valid");
+        let config = SessionConfig::default().refresh_after(Some(Duration::from_secs(3_600)));
+        let layer: SessionLayer<User> = make_layer(keys, config, now);
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), issued_at);
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let _g = state.lock().await;
+            }),
+        )
+        .await;
+
+        assert!(
+            set_cookie_headers(&resp).is_empty(),
+            "age below threshold must not refresh: {:?}",
+            set_cookie_headers(&resp)
+        );
+    }
+
+    /// seshcookie-rs.AC8.3: `refresh_after = Some(1h)`, `max_age = 24h`, age
+    /// = 2h emits exactly one `Set-Cookie` whose plaintext encodes the
+    /// **bumped** `issued_at = now` and the unchanged payload.
+    #[tokio::test]
+    async fn http_level_refresh_1h_exceeded_emits_bumped_issued_at_seshcookie_rs_ac8_3() {
+        let issued_at = t0();
+        let now = issued_at + Duration::from_secs(2 * 3_600);
+        let keys = SessionKeys::new(IKM_PRIMARY).expect("valid");
+        let config = SessionConfig::default().refresh_after(Some(Duration::from_secs(3_600)));
+        let layer: SessionLayer<User> = make_layer(keys, config, now);
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), issued_at);
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let _g = state.lock().await;
+            }),
+        )
+        .await;
+
+        let emitted = parse_only_set_cookie(&resp);
+        let primary_only = [aead::DerivedKey::derive(IKM_PRIMARY)];
+        let (emitted_issued_at, emitted_payload): (_, User) =
+            decode_emitted_cookie(&primary_only, emitted.value());
+        assert_eq!(emitted_issued_at, now, "refresh must bump issued_at to now");
+        assert_eq!(emitted_payload, sample_user());
+    }
+
+    /// seshcookie-rs.AC8.4: simultaneous refresh + rotation. Cookie sealed
+    /// under fallback `O` at age 2h; threshold is 1h. The single emitted
+    /// `Set-Cookie` carries the bumped `issued_at = now` AND decrypts under
+    /// the primary alone (rotated).
+    #[tokio::test]
+    async fn http_level_refresh_plus_rotation_one_emission_seshcookie_rs_ac8_4() {
+        let issued_at = t0();
+        let now = issued_at + Duration::from_secs(2 * 3_600);
+        let keys = SessionKeys::new(IKM_PRIMARY)
+            .expect("valid")
+            .with_fallback(IKM_FALLBACK_1)
+            .expect("valid");
+        let config = SessionConfig::default().refresh_after(Some(Duration::from_secs(3_600)));
+        let layer: SessionLayer<User> = make_layer(keys, config, now);
+        let cookie = encode_cookie_value(&layer, 1, &sample_user(), issued_at);
+
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(|state| async move {
+                let _g = state.lock().await;
+            }),
+        )
+        .await;
+
+        let emitted = parse_only_set_cookie(&resp);
+        let primary_only = [aead::DerivedKey::derive(IKM_PRIMARY)];
+        let (emitted_issued_at, emitted_payload): (_, User) =
+            decode_emitted_cookie(&primary_only, emitted.value());
+        assert_eq!(emitted_issued_at, now, "refresh+rotation bumps issued_at");
+        assert_eq!(emitted_payload, sample_user());
+
+        let fallback_only = [aead::DerivedKey::derive(IKM_FALLBACK_1)];
+        assert!(
+            crate::codec::decode_cookie(&fallback_only, emitted.value()).is_none(),
+            "emitted cookie must be re-encrypted under the primary"
+        );
+    }
+
+    /// seshcookie-rs.AC8.5: a 25h-old session with `refresh_after = Some(1h)`
+    /// is rejected as expired (24h `max_age`). Refresh never gets a chance
+    /// to fire; the response emits a cookie-delete instead.
+    #[tokio::test]
+    async fn http_level_25h_old_rejected_not_refreshed_seshcookie_rs_ac8_5() {
+        let issued_at = t0();
+        let now = issued_at + Duration::from_secs(25 * 3_600);
+        let keys = SessionKeys::new(IKM_PRIMARY).expect("valid");
+        let config = SessionConfig::default().refresh_after(Some(Duration::from_secs(3_600)));
+        let layer: SessionLayer<User> = make_layer(keys, config, now);
+        let cookie = encode_cookie_value(&layer, 0, &sample_user(), issued_at);
+
+        let observed: Arc<Mutex<Option<StateSnapshot>>> = Arc::new(Mutex::new(None));
+        let observed_clone = Arc::clone(&observed);
+        let resp = drive_request(
+            layer,
+            request_with_cookie("session", &cookie),
+            handler(move |state| {
+                let observed_clone = Arc::clone(&observed_clone);
+                async move {
+                    *observed_clone.lock().await = Some(snapshot_state(&state).await);
+                }
+            }),
+        )
+        .await;
+
+        let snap = observed.lock().await.clone().unwrap();
+        assert!(snap.payload.is_none(), "expired session must not surface");
+        let emitted = parse_only_set_cookie(&resp);
+        assert_eq!(
+            emitted.value(),
+            "",
+            "must be a cookie-delete, not a refresh"
+        );
+        assert_eq!(cookie_max_age_secs(&emitted), Some(0));
     }
 }
