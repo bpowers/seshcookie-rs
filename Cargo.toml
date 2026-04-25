@@ -12,6 +12,12 @@ categories = ["web-programming", "cryptography", "authentication"]
 repository = "https://github.com/bpowers/seshcookie-rs"
 homepage = "https://github.com/bpowers/seshcookie-rs"
 documentation = "https://docs.rs/seshcookie"
+exclude = [
+    "docs/",
+    "third_party/",
+    ".github/",
+    "deny.toml",
+]
 
 [dependencies]
 ring = "0.17.14"
