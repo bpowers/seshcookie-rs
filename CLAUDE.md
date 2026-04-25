@@ -2,9 +2,40 @@
 
 Stateless, encrypted, typed session cookies for Rust web applications — a Rust port of the Go [seshcookie](https://github.com/bpowers/seshcookie) library, targeting Axum 0.8 + Tower + Tokio. Published to crates.io as `seshcookie`.
 
+Last verified: 2026-04-24.
+
 ## Authoritative design
 
 The architecture, wire format, threat model, acceptance criteria, and implementation phases live in **`docs/design-plans/2026-04-24-seshcookie-rs.md`**. Read that before making architectural changes. Acceptance criteria are identified as `seshcookie-rs.AC{N}.{M}` and tests must reference them.
+
+## Source layout
+
+The crate is partitioned along the Functional Core / Imperative Shell line. Each module's first doc comment declares its side: a `pattern: Functional Core` annotation means the module is pure (no I/O, no clock reads, no randomness — `now` and RNG arrive as parameters), and a `pattern: Imperative Shell` annotation means the module performs side effects and delegates decisions to the core.
+
+- `src/lib.rs` — module wiring and the public re-exports listed under "Public API surface" below. Also exposes a `#[doc(hidden)] pub mod __testing` for integration-test cookie construction.
+- `src/error.rs` (Functional Core) — `BuildError`, `SessionRejection`, and the `IntoResponse` impl that maps `NotMounted` to HTTP 500.
+- `src/keys.rs` (Functional Core) — `SessionKeys` builder; per-key entropy validation; orders IKMs primary-first for downstream HKDF derivation.
+- `src/aead.rs` (Functional Core) — `DerivedKey` (HKDF-SHA256 derivation, ChaCha20-Poly1305 seal/open). Wraps `ring::aead`.
+- `src/envelope.rs` (Functional Core) — layer-1 plaintext format `version || issued_at || payload_json` and its parse/format helpers. Bumping `format_version` happens here.
+- `src/codec.rs` (Functional Core) — base64url-no-pad cookie value encode/decode and the cookie-attribute serialization for `Set-Cookie`.
+- `src/config.rs` (Functional Core) — `SessionConfig` builder, defaults, and the `SameSite` re-export. Cookie-attribute byte validation lives here.
+- `src/state.rs` (Functional Core) — `SessionState<T>` and `should_rewrite` (the pure rewrite decision function). The five rewrite triggers in the "Cookie rewrite discipline" section below are implemented here.
+- `src/layer.rs` (Imperative Shell) — `SessionLayer<T>`, `SessionService<S, T>`, request/response wiring; owns the single `SystemRandom` and the swappable clock. Production code reads `SystemTime::now`; tests inject deterministic clocks via the `pub(crate) with_clock` helper.
+- `src/extract.rs` (Imperative Shell) — Axum extractor for `Session<T>` (required) and the blanket `Option<Session<T>>` (optional). All `Session<T>` handle methods are `async`.
+- `tests/axum_integration.rs` — end-to-end tests against a real Axum router; exercises the `__testing` carve-out for the AC9.2 concurrency test.
+- `examples/axum_login.rs` — runnable example wiring the layer into an Axum app.
+
+## Public API surface
+
+Re-exported from `seshcookie::` at the crate root:
+
+- `BuildError`, `SessionRejection` (from `error`)
+- `SessionKeys` (from `keys`)
+- `SessionConfig`, `SameSite` (from `config`; `SameSite` is a re-export of `cookie::SameSite`)
+- `SessionLayer<T>`, `SessionService<S, T>` (from `layer`)
+- `Session<T>` (from `extract`)
+
+Plus `seshcookie::__testing` — `#[doc(hidden)]`, **not part of the SemVer surface**. It exists solely so `tests/axum_integration.rs` can build cookie values for the AC9.2 100-concurrent-requests test without re-implementing the seal pipeline. Application code must never import it; its contents may change without a major version bump.
 
 ## Coding standards
 
@@ -95,6 +126,7 @@ Not supported. Session payloads must fit a single ~4 KB cookie. If a consumer ne
 - `axum` — for integration tests and examples
 - `proptest` — property-based testing
 - `tokio-test` — test utilities
+- `http-body-util` — collecting `axum_core::response::Response` bodies in assertions
 
 ## Testing
 
