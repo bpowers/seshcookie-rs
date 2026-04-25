@@ -1,6 +1,11 @@
-//! Layer-1 plaintext format for sealed session cookies.
+//! Layer-1 plaintext codec: `version || issued_at || payload_json`.
 //!
 //! pattern: Functional Core
+//!
+//! The format version byte and the `issued_at` timestamp live inside the AEAD-authenticated
+//! plaintext so they cannot be tampered with or forged by the client. An attacker cannot
+//! extend their own session by editing `Max-Age` bytes, and a future v2 server cannot be
+//! tricked into v1 parsing by replaying old bytes.
 //!
 //! This module is part of the Functional Core: it performs pure data
 //! transformation between a `(SystemTime, payload_json)` pair and the
@@ -16,12 +21,6 @@
 //!     |     (1 byte)      |          (8 bytes)               |   (variable)   |
 //!     +-------------------+----------------------------------+----------------+
 //! ```
-//!
-//! `format_version` and `issued_at` live *inside* the AEAD plaintext, so any
-//! tampering with either field destroys the authentication tag and is rejected
-//! at the decryption boundary. An attacker therefore cannot downgrade a future
-//! v2 server to v1 parsing by replaying old bytes, nor can they extend a
-//! session's lifetime by editing `issued_at` outside the AEAD.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

@@ -5,10 +5,15 @@
 //! This module is the boundary between the synchronous request-extraction
 //! machinery (`http::request::Parts::extensions`) and the typed session API
 //! exposed to handlers. It performs no business logic of its own: requests
-//! land here only after Phase 3's `SessionService` has populated the request
-//! extensions with an `Arc<Mutex<SessionState<T>>>`. The extractor's job is
-//! to retrieve that handle, hand it to the handler, and let the handler call
-//! the async methods that mutate the inner [`SessionState`].
+//! land here only after [`crate::SessionLayer`]'s `SessionService` has populated
+//! the request extensions with an `Arc<Mutex<SessionState<T>>>`. The extractor's
+//! job is to retrieve that handle, hand it to the handler, and let the handler
+//! call the async methods that mutate the inner state.
+//!
+//! Handlers declaring `Session<T>` get [`crate::SessionRejection::NotMounted`]
+//! (HTTP 500) when the corresponding [`crate::SessionLayer<T>`] is missing.
+//! Handlers declaring `Option<Session<T>>` get `None` instead, and decide
+//! locally how to react.
 //!
 //! # Usage
 //!

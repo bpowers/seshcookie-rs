@@ -1,27 +1,22 @@
-//! Tower [`Layer`] and [`Service`] wiring. This module is framework-agnostic;
-//! Axum-specific extractor ergonomics layer on top in `src/extract.rs` (Phase 4).
+//! Tower [`Layer`] and [`Service`] wiring. Framework-agnostic at this layer — the
+//! Axum-specific extractor lives in [`crate::extract`] (`src/extract.rs`).
 //!
 //! pattern: Imperative Shell
 //!
-//! This is the I/O-touching layer that wraps the functional core in
-//! `src/{aead,codec,envelope,state}.rs`. It owns the OS RNG handle, reads the
-//! wall clock, parses HTTP headers, and emits `Set-Cookie` on the response.
+//! [`SessionLayer<T>`] wraps the per-layer policy (derived keys, config, RNG) and
+//! produces a [`SessionService<S, T>`] for any inner service `S`. The service's
+//! request path parses the configured `Cookie` header, decrypts and deserializes the
+//! payload, inserts `Arc<tokio::sync::Mutex<SessionState<T>>>` into the request
+//! extensions, and delegates to the inner service. The response path runs
+//! [`crate::state::should_rewrite`] and emits at most one `Set-Cookie` header.
+//!
 //! All decisions about *whether* to rewrite are delegated to the pure
 //! [`state::should_rewrite`] decision function; this module is responsible for
-//! the side-effecting steps that surround it.
+//! the side-effecting steps (clock reads, RNG fill, header parsing/emission)
+//! that surround it.
 //!
-//! # Model
-//!
-//! - [`SessionLayer<T>`] is constructed once per application startup from a
-//!   [`SessionKeys`] and a [`SessionConfig`]. It eagerly derives the
-//!   [`DerivedKey`] list (HKDF per key) and primes the OS RNG so the request
-//!   path never blocks on `SystemRandom` initialization.
-//! - [`SessionService<S, T>`] wraps an inner Tower service. Its `Service::call`
-//!   decrypts the incoming cookie (if any), deserializes the JSON payload as
-//!   `T`, inserts a `Arc<tokio::sync::Mutex<SessionState<T>>>` into the request
-//!   extensions, delegates to the inner service, and then consults
-//!   [`state::should_rewrite`] on the response path, appending exactly one
-//!   `Set-Cookie` header if warranted.
+//! [`Layer`]: tower::Layer
+//! [`Service`]: tower::Service
 
 use std::future::Future;
 use std::marker::PhantomData;
@@ -103,23 +98,27 @@ impl<T> SessionLayer<T> {
     /// At construction time this function:
     ///
     /// 1. Derives each IKM in `keys` via HKDF-SHA256 and stores the resulting
-    ///    [`DerivedKey`] list in `Arc<[_]>`.
+    ///    AEAD keys in an `Arc<[_]>`.
     /// 2. Constructs a single [`SystemRandom`] and primes it with a one-byte
     ///    `fill` so the first request-path seal does not pay the cost of OS
     ///    RNG initialization.
+    ///
+    /// # Errors
+    ///
+    /// Currently infallible beyond the per-key validation already performed in
+    /// [`SessionKeys::new`]. The `Result` return type is retained for forward
+    /// compatibility.
     ///
     /// # Examples
     ///
     /// ```
     /// use seshcookie::{SessionConfig, SessionKeys, SessionLayer};
     ///
-    /// #[derive(serde::Serialize, serde::Deserialize)]
-    /// struct AppSession { user_id: u64 }
-    ///
-    /// let keys = SessionKeys::new(&[0u8; 32]).expect("32-byte secret is valid");
-    /// let layer: SessionLayer<AppSession> =
-    ///     SessionLayer::new(keys, SessionConfig::default()).expect("build");
-    /// let _layer_clone = layer.clone();
+    /// # #[derive(serde::Serialize, serde::Deserialize)]
+    /// # struct MySession { user_id: u64 }
+    /// let keys = SessionKeys::new(b"0123456789abcdef0123456789abcdef")?;
+    /// let layer = SessionLayer::<MySession>::new(keys, SessionConfig::default())?;
+    /// # Ok::<(), seshcookie::BuildError>(())
     /// ```
     pub fn new(keys: SessionKeys, config: SessionConfig) -> Result<Self, BuildError> {
         let derived: Vec<DerivedKey> = keys.ikm_in_order().map(DerivedKey::derive).collect();

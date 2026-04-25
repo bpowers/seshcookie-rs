@@ -1,26 +1,38 @@
-//! Error types surfaced to callers when constructing crate primitives.
+//! Public error types.
 //!
 //! pattern: Functional Core
 //!
+//! [`BuildError`] signals misuse at construction time — an empty or too-short secret.
+//! It is returned from [`crate::SessionKeys::new`] and related constructors. It is never
+//! produced during request handling.
+//!
+//! [`SessionRejection`] signals an Axum extractor failure — specifically, that a
+//! handler asked for a [`crate::Session<T>`] but no matching [`crate::SessionLayer<T>`]
+//! was mounted. It maps to HTTP 500 via the `IntoResponse` impl.
+//!
 //! This module is part of the Functional Core: it contains pure type
 //! definitions and `Display` implementations only, with no I/O or runtime
-//! side effects.
-//!
-//! [`SessionRejection`]'s `IntoResponse` impl constructs an
+//! side effects. [`SessionRejection`]'s `IntoResponse` impl constructs an
 //! `axum_core::response::Response` from a status code and a static string —
-//! this is a pure construction (no network, no clock, no randomness) and
-//! therefore stays inside the Functional Core. Phase 4's `Session<T>`
-//! extractor (the boundary code that actually returns this rejection to
-//! Axum) lives in `src/extract.rs`.
+//! a pure construction (no network, no clock, no randomness).
 
 use axum_core::response::{IntoResponse, Response};
 use http::StatusCode;
 
-/// Errors returned when constructing a [`crate::SessionKeys`] or (in later phases) a
-/// `SessionLayer`.
+/// Errors returned when constructing [`crate::SessionKeys`] or [`crate::SessionLayer`].
 ///
 /// All variants indicate caller misuse at construction time and never occur on the
 /// request-handling path.
+///
+/// ```
+/// use seshcookie::{BuildError, SessionKeys};
+///
+/// assert_eq!(SessionKeys::new(&[]).err(), Some(BuildError::EmptyKey));
+/// assert_eq!(
+///     SessionKeys::new(&[0u8; 8]).err(),
+///     Some(BuildError::ShortKey { len: 8 }),
+/// );
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum BuildError {
     /// The caller provided an empty secret. At least 16 bytes of high-entropy keying

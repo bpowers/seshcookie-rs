@@ -1,15 +1,19 @@
-//! Per-request session state plus the pure decision function that the Tower
-//! service (Phase 3) calls on the response path to decide whether to emit,
-//! delete, or skip the `Set-Cookie` header.
+//! Per-request session state and the pure decision function used on the response path.
 //!
 //! pattern: Functional Core
+//!
+//! `SessionState<T>` holds the typed payload, an `issued_at` timestamp, the SHA-256 of
+//! the layer-1 plaintext observed on entry, the zero-based index of the decrypt key that
+//! succeeded (or `None` if no cookie), and mutation bookkeeping. The response path calls
+//! `should_rewrite` to decide whether to emit a fresh cookie, emit a cookie-delete, or
+//! skip — with full support for rotation migration and opt-in sliding refresh.
 //!
 //! This module is part of the Functional Core: every public function is
 //! synchronous, takes the current time as an explicit `now: SystemTime`
 //! parameter, and produces deterministic output from its inputs alone — no
-//! wall-clock reads, no I/O, no randomness. Phase 3's `SessionService` (the
-//! Imperative Shell) supplies `now`, calls these functions, and is responsible
-//! for any HTTP-level side effects.
+//! wall-clock reads, no I/O, no randomness. The [`crate::SessionLayer`]'s
+//! `SessionService` (the Imperative Shell) supplies `now`, calls these functions,
+//! and is responsible for any HTTP-level side effects.
 
 use std::time::{Duration, SystemTime};
 

@@ -1,6 +1,15 @@
-//! ChaCha20-Poly1305 AEAD primitives with HKDF-SHA256 key derivation.
+//! ChaCha20-Poly1305 AEAD via [`ring::aead::LessSafeKey`].
 //!
 //! pattern: Functional Core
+//!
+//! This module exposes three crate-internal primitives: `DerivedKey::derive`
+//! (HKDF-SHA256 domain-separated by version and AEAD choice), `seal`
+//! (ChaCha20-Poly1305 with a fresh 12-byte nonce), and `try_decrypt`
+//! (rotation-aware decrypt against an ordered key list).
+//!
+//! Nonces are drawn from a [`ring::rand::SystemRandom`] constructed once at
+//! [`crate::SessionLayer::new`] time and primed with a one-byte `fill` so the OS
+//! RNG is initialized before the first request arrives.
 //!
 //! The caller-supplied `rng` parameter in `seal` makes the randomness source
 //! explicit and injected, keeping the module's logic pure data transformation
@@ -17,7 +26,7 @@
 //!
 //! ## Rotation
 //!
-//! [`try_decrypt`] walks an ordered slice of [`DerivedKey`] values and returns the
+//! `try_decrypt` walks an ordered slice of derived keys and returns the
 //! first key that authenticates, paired with its index in the slice. Phase 3 uses
 //! the index to decide whether to auto-migrate the cookie to the primary key on
 //! response.

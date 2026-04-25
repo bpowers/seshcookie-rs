@@ -1,10 +1,15 @@
-//! Session key validation and HKDF derivation parameters.
+//! User secret validation and HKDF-SHA256 derivation parameters.
 //!
 //! pattern: Functional Core
 //!
+//! [`SessionKeys`] holds an ordered list of user-supplied secrets: one primary plus
+//! zero or more fallbacks. Secrets are validated for length at construction time;
+//! derivation into the AEAD-key form happens at [`crate::SessionLayer::new`] so the
+//! request path never runs HKDF.
+//!
 //! This module is part of the Functional Core: it performs pure input validation on
-//! caller-supplied keying material and exposes constants used by the AEAD layer in
-//! later phases. No I/O, randomness, or wall-clock reads occur here.
+//! caller-supplied keying material and exposes constants used by the AEAD layer.
+//! No I/O, randomness, or wall-clock reads occur here.
 
 use crate::error::BuildError;
 
@@ -47,10 +52,24 @@ pub struct SessionKeys {
 impl SessionKeys {
     /// Construct a new key list from a single primary secret.
     ///
+    /// The secret must be at least 16 bytes of uniformly-random keying material. This
+    /// crate does not apply a password-hashing KDF — supplying a low-entropy string as
+    /// the secret makes offline attacks trivial.
+    ///
     /// # Errors
     ///
     /// Returns [`BuildError::EmptyKey`] if `primary` is empty, or
     /// [`BuildError::ShortKey`] if its length is below 16 bytes.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use seshcookie::SessionKeys;
+    ///
+    /// let keys = SessionKeys::new(b"0123456789abcdef0123456789abcdef")?;
+    /// # let _ = keys;
+    /// # Ok::<(), seshcookie::BuildError>(())
+    /// ```
     pub fn new(primary: &[u8]) -> Result<Self, BuildError> {
         validate_ikm(primary)?;
         Ok(Self {
@@ -69,6 +88,17 @@ impl SessionKeys {
     /// Returns [`BuildError::EmptyKey`] or [`BuildError::ShortKey`] on invalid input.
     /// Because the method consumes `self`, the caller's prior value is dropped on
     /// error and no half-appended state is observable.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use seshcookie::SessionKeys;
+    ///
+    /// let keys = SessionKeys::new(b"new-key-0123456789abcdef0123456789")?
+    ///     .with_fallback(b"old-key-0123456789abcdef0123456789")?;
+    /// # let _ = keys;
+    /// # Ok::<(), seshcookie::BuildError>(())
+    /// ```
     pub fn with_fallback(mut self, fallback: &[u8]) -> Result<Self, BuildError> {
         validate_ikm(fallback)?;
         self.fallbacks.push(fallback.to_vec());
@@ -86,6 +116,20 @@ impl SessionKeys {
     ///
     /// Returns [`BuildError::EmptyKey`] or [`BuildError::ShortKey`] on the first
     /// invalid entry encountered during validation.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use seshcookie::SessionKeys;
+    ///
+    /// let keys = SessionKeys::new(b"v3-0123456789abcdef0123456789abc")?
+    ///     .with_fallbacks([
+    ///         &b"v2-0123456789abcdef0123456789abc"[..],
+    ///         &b"v1-0123456789abcdef0123456789abc"[..],
+    ///     ])?;
+    /// # let _ = keys;
+    /// # Ok::<(), seshcookie::BuildError>(())
+    /// ```
     pub fn with_fallbacks<I, B>(mut self, iter: I) -> Result<Self, BuildError>
     where
         I: IntoIterator<Item = B>,

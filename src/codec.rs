@@ -1,17 +1,22 @@
-//! Cookie codec: base64url(no-pad) over AEAD(envelope(payload)).
+//! Cookie-value codec composing envelope + AEAD + base64url-no-pad.
 //!
 //! pattern: Functional Core
 //!
-//! This module is the single composition unit Phase 3's `SessionService` will
-//! call on the request and response paths. It is intentionally thin — three
-//! steps in each direction with no logic of its own — so the surface area that
-//! Phase 3 has to test or mock is minimal.
+//! `encode_cookie` seals a layer-1 plaintext and base64-encodes the result;
+//! `decode_cookie` reverses it and tries the ordered key list until one
+//! authenticates. Both are used crate-internally by [`crate::SessionLayer`]'s
+//! request and response paths.
+//!
+//! This module is the single composition unit the [`crate::SessionLayer`]'s
+//! `SessionService` calls on the request and response paths. It is intentionally
+//! thin — three steps in each direction with no logic of its own — so the surface
+//! area downstream code has to test or mock is minimal.
 //!
 //! ## Encode pipeline
 //!
-//! 1. [`envelope::encode_envelope`] builds the layer-1 plaintext
+//! 1. `envelope::encode_envelope` builds the layer-1 plaintext
 //!    (`format_version || issued_at || payload_json`).
-//! 2. [`aead::seal`] encrypts that plaintext under the supplied [`DerivedKey`]
+//! 2. `aead::seal` encrypts that plaintext under the supplied derived key
 //!    with a fresh random nonce, producing `nonce || ciphertext || tag`.
 //! 3. URL-safe base64 with no padding turns the binary blob into an ASCII
 //!    cookie value safe for `Set-Cookie` headers.

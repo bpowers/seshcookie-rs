@@ -11,6 +11,15 @@
 
 use std::time::Duration;
 
+/// Re-export of [`cookie::SameSite`]. Stored by [`SessionConfig`] and reflected in the
+/// emitted `SameSite` cookie attribute.
+///
+/// ```
+/// use seshcookie::{SameSite, SessionConfig};
+///
+/// let c = SessionConfig::default().same_site(SameSite::Strict);
+/// assert_eq!(c.same_site_ref(), SameSite::Strict);
+/// ```
 pub use cookie::SameSite;
 
 /// Returns `true` if every byte in `s` is safe for use in a cookie attribute
@@ -87,6 +96,13 @@ impl SessionConfig {
     /// horizontal tab — i.e., control characters, DEL, high-bit bytes, or NUL.
     /// Cookie names appear verbatim in `Set-Cookie` response headers; catching
     /// invalid bytes here at setup time prevents a panic on every request.
+    ///
+    /// ```
+    /// use seshcookie::SessionConfig;
+    ///
+    /// let c = SessionConfig::default().cookie_name("my_session");
+    /// assert_eq!(c.cookie_name_ref(), "my_session");
+    /// ```
     #[must_use]
     pub fn cookie_name(mut self, name: impl Into<String>) -> Self {
         let name = name.into();
@@ -104,6 +120,13 @@ impl SessionConfig {
     ///
     /// Panics if `path` contains any byte outside visible ASCII (0x20-0x7E) or
     /// horizontal tab — i.e., control characters, DEL, high-bit bytes, or NUL.
+    ///
+    /// ```
+    /// use seshcookie::SessionConfig;
+    ///
+    /// let c = SessionConfig::default().path("/api");
+    /// assert_eq!(c.path_ref(), "/api");
+    /// ```
     #[must_use]
     pub fn path(mut self, path: impl Into<String>) -> Self {
         let path = path.into();
@@ -122,6 +145,13 @@ impl SessionConfig {
     ///
     /// Panics if `domain` contains any byte outside visible ASCII (0x20-0x7E) or
     /// horizontal tab — i.e., control characters, DEL, high-bit bytes, or NUL.
+    ///
+    /// ```
+    /// use seshcookie::SessionConfig;
+    ///
+    /// let c = SessionConfig::default().domain("example.com");
+    /// assert_eq!(c.domain_ref(), Some("example.com"));
+    /// ```
     #[must_use]
     pub fn domain(mut self, domain: impl Into<String>) -> Self {
         let domain = domain.into();
@@ -134,6 +164,13 @@ impl SessionConfig {
     }
 
     /// Clear the cookie `Domain` attribute - emit a host-scoped cookie.
+    ///
+    /// ```
+    /// use seshcookie::SessionConfig;
+    ///
+    /// let c = SessionConfig::default().domain("example.com").no_domain();
+    /// assert!(c.domain_ref().is_none());
+    /// ```
     #[must_use]
     pub fn no_domain(mut self) -> Self {
         self.domain = None;
@@ -142,6 +179,14 @@ impl SessionConfig {
 
     /// Set the server-side session maximum age. Cookies older than this (by
     /// authenticated `issued_at`) are rejected and a cookie-delete is emitted.
+    ///
+    /// ```
+    /// use seshcookie::SessionConfig;
+    /// use std::time::Duration;
+    ///
+    /// let c = SessionConfig::default().max_age(Duration::from_secs(60 * 60));
+    /// assert_eq!(c.max_age_ref(), Duration::from_secs(60 * 60));
+    /// ```
     #[must_use]
     pub fn max_age(mut self, max_age: Duration) -> Self {
         self.max_age = max_age;
@@ -150,6 +195,13 @@ impl SessionConfig {
 
     /// Set the cookie `Secure` attribute (default `true`). Set to `false` only
     /// for local development over plain HTTP.
+    ///
+    /// ```
+    /// use seshcookie::SessionConfig;
+    ///
+    /// let c = SessionConfig::default().secure(false);
+    /// assert!(!c.is_secure());
+    /// ```
     #[must_use]
     pub fn secure(mut self, secure: bool) -> Self {
         self.secure = secure;
@@ -157,6 +209,13 @@ impl SessionConfig {
     }
 
     /// Set the cookie `HttpOnly` attribute. Default: `true`.
+    ///
+    /// ```
+    /// use seshcookie::SessionConfig;
+    ///
+    /// let c = SessionConfig::default().http_only(false);
+    /// assert!(!c.is_http_only());
+    /// ```
     #[must_use]
     pub fn http_only(mut self, http_only: bool) -> Self {
         self.http_only = http_only;
@@ -164,6 +223,13 @@ impl SessionConfig {
     }
 
     /// Set the cookie `SameSite` attribute. Default: `SameSite::Lax`.
+    ///
+    /// ```
+    /// use seshcookie::{SameSite, SessionConfig};
+    ///
+    /// let c = SessionConfig::default().same_site(SameSite::Strict);
+    /// assert_eq!(c.same_site_ref(), SameSite::Strict);
+    /// ```
     #[must_use]
     pub fn same_site(mut self, same_site: SameSite) -> Self {
         self.same_site = same_site;
@@ -173,6 +239,14 @@ impl SessionConfig {
     /// Enable or disable sliding refresh. `Some(d)` rewrites the cookie with a
     /// bumped `issued_at` once the session is older than `d` (but still within
     /// `max_age`). `None` disables sliding refresh - the default.
+    ///
+    /// ```
+    /// use seshcookie::SessionConfig;
+    /// use std::time::Duration;
+    ///
+    /// let c = SessionConfig::default().refresh_after(Some(Duration::from_secs(60 * 60)));
+    /// assert_eq!(c.refresh_after_ref(), Some(Duration::from_secs(60 * 60)));
+    /// ```
     #[must_use]
     pub fn refresh_after(mut self, refresh_after: Option<Duration>) -> Self {
         self.refresh_after = refresh_after;
