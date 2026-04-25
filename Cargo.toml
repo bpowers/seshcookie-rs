@@ -23,6 +23,7 @@ tower = { version = "0.5", features = ["util"] }
 tower-layer = "0.3"
 tower-service = "0.3"
 tracing = { version = "0.1", optional = true }
+axum-core = "0.5"
 
 [features]
 default = []
@@ -31,3 +32,5 @@ tracing = ["dep:tracing"]
 [dev-dependencies]
 proptest = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+axum = { version = "0.8", default-features = false, features = ["json", "tokio", "http1"] }
+http-body-util = "0.1"
