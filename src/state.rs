@@ -13,6 +13,10 @@
 
 use std::time::{Duration, SystemTime};
 
+use serde::Serialize;
+
+use crate::envelope;
+
 /// Per-request state. Wrapped in `Arc<tokio::sync::Mutex<_>>` by Phase 3's
 /// `SessionService` so that the `Session<T>` extractor (Phase 4) can mutate
 /// `payload` and `mutated` via its async handle methods without requiring a
@@ -21,7 +25,6 @@ use std::time::{Duration, SystemTime};
 /// `Debug` is implemented manually (not derived) so the payload bytes never
 /// enter a trace log. Consumers whose `T` does not itself implement `Debug`
 /// can still use this crate — no `T: Debug` bound leaks.
-#[allow(dead_code)] // Wired into the non-test compile graph by Phase 3's `SessionService`.
 pub(crate) struct SessionState<T> {
     /// The currently-held typed session payload, or `None` if the request had
     /// no cookie, the cookie was malformed, the cookie was expired, or the
@@ -64,7 +67,7 @@ pub(crate) struct SessionState<T> {
 ///
 /// `Debug` is implemented manually so the `payload` field never renders in
 /// trace logs.
-#[allow(dead_code)] // Wired into the non-test compile graph by Phase 3's `SessionService`.
+#[allow(dead_code)] // Constructed by Phase 3's request path; tests build it directly.
 pub(crate) struct DecodedCookie<T> {
     pub(crate) payload: T,
     pub(crate) issued_at: SystemTime,
@@ -99,10 +102,10 @@ impl<T> std::fmt::Debug for DecodedCookie<T> {
     }
 }
 
-/// Outcome of `should_rewrite` (added in Task 2). Phase 3's `SessionService`
-/// response path maps each variant to a concrete `Set-Cookie` header (or the
-/// absence thereof).
-#[allow(dead_code)] // Variants are constructed by `should_rewrite` in Task 2.
+/// Outcome of `should_rewrite`. Phase 3's `SessionService` response path
+/// maps each variant to a concrete `Set-Cookie` header (or the absence
+/// thereof).
+#[allow(dead_code)] // Variant fields are read by Phase 3's response path; tests pattern-match locally.
 #[derive(Debug)]
 pub(crate) enum RewriteAction {
     /// Do nothing — no `Set-Cookie` header.
@@ -121,9 +124,9 @@ pub(crate) enum RewriteAction {
 
 impl<T> SessionState<T> {
     /// Build an empty state (no session payload, no prior cookie). The
-    /// `issued_at` field carries `now` as a placeholder; the decision
-    /// function (Task 2) will substitute its own `now` when computing the
-    /// candidate plaintext for a brand-new session.
+    /// `issued_at` field carries `now` as a placeholder; `should_rewrite`
+    /// substitutes its own `now` when computing the candidate plaintext for
+    /// a brand-new session.
     #[allow(dead_code)] // Wired into the non-test compile graph by Phase 3's request path.
     pub(crate) fn new_empty(now: SystemTime) -> Self {
         Self {
@@ -199,12 +202,136 @@ impl<T> SessionState<T> {
 
 /// SHA-256 of the supplied bytes. Returned as a 32-byte array so it can be
 /// stored by value inside `SessionState` without heap allocation.
-#[allow(dead_code)] // Wired into the non-test compile graph by Phase 3 and Task 2.
 pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
     let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
     let mut out = [0u8; 32];
     out.copy_from_slice(digest.as_ref());
     out
+}
+
+/// Pure decision: given the current `SessionState` and the time/refresh
+/// policy, return what the response path should emit.
+///
+/// # Decision table
+///
+/// Evaluated top-to-bottom. Each row corresponds to one logical case in the
+/// design plan's rewrite-discipline section.
+///
+/// 1. `state.payload = None` and `state.original_plaintext_hash = Some(_)` →
+///    [`RewriteAction::Delete`]. The browser holds a cookie that is no longer
+///    valid: the handler called `clear()` on a valid cookie, the cookie was
+///    expired at ingress and `from_decrypt` parked us here, or the cookie
+///    decrypted but failed JSON deserialization for `T`. In every case the
+///    browser's copy must be invalidated.
+///
+/// 2. `state.payload = None` and `state.original_plaintext_hash = None` →
+///    [`RewriteAction::None`]. There was no session on entry and there is
+///    none on exit (the handler never touched `Session<T>`, or it called
+///    `session.clear()` on a request that had no cookie).
+///
+/// 3. `state.payload = Some(_)`. Compute a candidate layer-1 plaintext using
+///    `effective_issued_at`:
+///
+///    - When `state.original_plaintext_hash = None` (brand-new session, no
+///      prior cookie), `effective_issued_at = now`.
+///    - Otherwise (continuing session), `effective_issued_at =
+///      state.issued_at`.
+///
+///    Then evaluate the sliding-refresh branch: when `refresh_after =
+///    Some(threshold)` and `now - effective_issued_at` is strictly greater
+///    than `threshold` and strictly less than `max_age`, set
+///    `effective_issued_at = now` and mark the refresh as fired.
+///
+///    Build the candidate plaintext from `(effective_issued_at,
+///    serde_json::to_vec(&payload))` and hash it. Emit when any of the
+///    following holds: `state.needs_rewrite` is true (rotation migration or
+///    expired-cookie cleanup forced upstream), the refresh fired, or the
+///    candidate hash differs from `state.original_plaintext_hash`. Otherwise
+///    skip the emission — the hash-compare suppresses no-op rewrites that
+///    would otherwise fire on benign handler activity (read-only access,
+///    `insert(same_value)`, `modify` no-op closures).
+///
+/// # Errors
+///
+/// `serde_json::to_vec(payload)` failure (which is exceptionally rare for
+/// well-typed `T`) is treated as [`RewriteAction::None`] — the safe default.
+/// A partial rewrite is worse than no rewrite; if the payload truly cannot
+/// serialize, the next request will produce the same outcome and the
+/// handler can react then.
+///
+/// # Time
+///
+/// `now` is supplied by the caller. This function performs no wall-clock
+/// reads; it is fully deterministic given its inputs. The strict-`<` /
+/// strict-`>` comparisons against `max_age` and `threshold` mean that at
+/// exactly the boundary, the session is still valid (consistent with
+/// [`SessionState::from_decrypt`]) and refresh does not fire (a session
+/// exactly at the threshold is "unchanged enough" to skip the rewrite).
+#[allow(dead_code)] // Wired into the non-test compile graph by Phase 3's `SessionService`.
+pub(crate) fn should_rewrite<T>(
+    state: &SessionState<T>,
+    max_age: Duration,
+    refresh_after: Option<Duration>,
+    now: SystemTime,
+) -> RewriteAction
+where
+    T: Serialize,
+{
+    // Cases 1 and 2: no payload to emit. Distinguish by whether a prior
+    // cookie was present so we know whether to clear the browser's copy.
+    let Some(payload) = state.payload.as_ref() else {
+        return if state.original_plaintext_hash.is_some() {
+            RewriteAction::Delete
+        } else {
+            RewriteAction::None
+        };
+    };
+
+    // Serialization failure is exceptionally rare for well-typed `T`; the
+    // safe default is to emit nothing rather than risk a partial rewrite.
+    let Ok(payload_json) = serde_json::to_vec(payload) else {
+        return RewriteAction::None;
+    };
+
+    // A new session (no prior cookie) takes its `issued_at` from the response
+    // path's `now`. A continuing session preserves the timestamp embedded in
+    // the incoming cookie so a rotation-only rewrite cannot extend lifetime.
+    let base_issued_at = if state.original_plaintext_hash.is_none() {
+        now
+    } else {
+        state.issued_at
+    };
+
+    let mut effective_issued_at = base_issued_at;
+    let mut refresh_fired = false;
+    if let Some(threshold) = refresh_after
+        && let Ok(age) = now.duration_since(base_issued_at)
+        && age > threshold
+        && age < max_age
+    {
+        effective_issued_at = now;
+        refresh_fired = true;
+    }
+
+    let candidate = envelope::encode_envelope(effective_issued_at, &payload_json);
+    let candidate_hash = sha256(&candidate);
+
+    // For a brand-new session there is nothing to compare against, so we
+    // always emit. For a continuing session we compare the candidate against
+    // the cookie's original hash to suppress no-op rewrites.
+    let hash_changed = match state.original_plaintext_hash {
+        Some(h) => h != candidate_hash,
+        None => true,
+    };
+
+    if state.needs_rewrite || refresh_fired || hash_changed {
+        RewriteAction::Emit {
+            plaintext: candidate,
+            issued_at: effective_issued_at,
+        }
+    } else {
+        RewriteAction::None
+    }
 }
 
 #[cfg(test)]
@@ -498,6 +625,433 @@ mod tests {
         assert!(
             !s.contains("99"),
             "payload value must not appear in Debug output: {s}"
+        );
+    }
+
+    // --- should_rewrite: decision-table coverage --------------------------------
+
+    /// Construct a `SessionState` whose `original_plaintext_hash` is the real
+    /// SHA-256 of the layer-1 plaintext for the given payload and `issued_at`.
+    /// Lets the `should_rewrite` tests build a "just decoded the cookie" state
+    /// without going through the (yet to exist) Phase 3 request path.
+    fn state_from_valid_cookie(
+        payload: UserPayload,
+        issued_secs: u64,
+        key_idx: usize,
+        max_age: Duration,
+        now: SystemTime,
+    ) -> SessionState<UserPayload> {
+        SessionState::from_decrypt(Some(decoded(payload, issued_secs, key_idx)), max_age, now)
+    }
+
+    const HOUR: Duration = Duration::from_secs(3_600);
+
+    /// Decode an emitted layer-1 plaintext back into `(issued_at, payload)`.
+    /// Used by the should_rewrite tests to assert that emitted bytes round-
+    /// trip to the expected payload and timestamp.
+    fn decode_emitted(plaintext: &[u8]) -> (SystemTime, UserPayload) {
+        let (ts, payload_bytes) =
+            envelope::decode_envelope(plaintext).expect("emitted plaintext must decode");
+        let payload: UserPayload = serde_json::from_slice(&payload_bytes)
+            .expect("payload bytes must parse as UserPayload");
+        (ts, payload)
+    }
+
+    /// Decision table row 1 (payload=None + hash=Some): a read-only handler
+    /// against a valid cookie emits zero `Set-Cookie` headers.
+    /// (Already covered above as the initial TDD RED test —
+    /// `should_rewrite_read_only_emits_none_seshcookie_rs_ac3_1`.)
+    ///
+    /// seshcookie-rs.AC3.1: `session.get().await` followed by no mutation. The
+    /// candidate plaintext hash matches `original_plaintext_hash`, no rotation
+    /// migration is pending, no refresh fires, so the response path emits
+    /// nothing.
+    #[test]
+    fn should_rewrite_read_only_emits_none_seshcookie_rs_ac3_1() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 3_600;
+        let state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "read-only handler must not trigger a Set-Cookie: got {action:?}"
+        );
+    }
+
+    /// seshcookie-rs.AC3.2: `session.insert(same_value)` is suppressed by the
+    /// hash-compare. `state.mutated = true` alone does not force a rewrite —
+    /// the candidate plaintext must hash equal to the original. This is decision
+    /// table row 4 (payload=Some + mutated + hash same → None).
+    #[test]
+    fn should_rewrite_insert_same_value_suppressed_by_hash_seshcookie_rs_ac3_2() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 3_600;
+        let mut state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        // Simulate `Session::insert(same_value)`: payload identical, mutated flag set.
+        state.mutated = true;
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "insert(same_value) must be suppressed by hash-compare: got {action:?}"
+        );
+    }
+
+    /// seshcookie-rs.AC3.3: `session.insert(different_value)` emits exactly one
+    /// `Set-Cookie` whose plaintext encodes the new payload at the
+    /// **preserved** `issued_at` (no refresh triggered).
+    /// Decision table row 3 (payload=Some + mutated + hash differs → Emit,
+    /// issued_at preserved).
+    #[test]
+    fn should_rewrite_insert_different_value_emits_seshcookie_rs_ac3_3() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 3_600;
+        let original_issued_at = fixed_time(issued_secs);
+        let mut state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        // Simulate `Session::insert(different_value)`.
+        let new_payload = UserPayload {
+            id: 100,
+            name: "bob".into(),
+        };
+        state.payload = Some(new_payload.clone());
+        state.mutated = true;
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        match action {
+            RewriteAction::Emit {
+                plaintext,
+                issued_at,
+            } => {
+                assert_eq!(
+                    issued_at, original_issued_at,
+                    "data-change rewrite must preserve original issued_at"
+                );
+                let (decoded_ts, decoded_payload) = decode_emitted(&plaintext);
+                assert_eq!(decoded_ts, original_issued_at);
+                assert_eq!(decoded_payload, new_payload);
+            }
+            other => panic!("expected Emit, got {other:?}"),
+        }
+    }
+
+    /// seshcookie-rs.AC3.4: `session.modify(|_|()).await` (no-op closure) is
+    /// suppressed by the hash-compare even though `mutated = true`. Same
+    /// decision-table row as AC3.2 (row 4), but a separate test makes the
+    /// AC reference explicit.
+    #[test]
+    fn should_rewrite_modify_no_op_suppressed_by_hash_seshcookie_rs_ac3_4() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 3_600;
+        let mut state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        // Simulate `Session::modify(|_|())`: handler ran, no fields touched.
+        state.mutated = true;
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "modify(no-op) must be suppressed by hash-compare: got {action:?}"
+        );
+    }
+
+    /// seshcookie-rs.AC3.5: `session.clear()` on a request with a valid cookie
+    /// emits exactly one delete cookie. Decision table row 1 (payload=None +
+    /// hash=Some → Delete).
+    #[test]
+    fn should_rewrite_clear_on_valid_cookie_returns_delete_seshcookie_rs_ac3_5() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 3_600;
+        let mut state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        // Simulate `Session::clear()` on a request that had a cookie.
+        state.payload = None;
+        state.mutated = true;
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        assert!(
+            matches!(action, RewriteAction::Delete),
+            "clear() on valid cookie must request delete: got {action:?}"
+        );
+    }
+
+    /// seshcookie-rs.AC3.6: `session.clear()` on a request without a cookie
+    /// emits nothing. Decision table row 2 (payload=None + hash=None → None).
+    #[test]
+    fn should_rewrite_clear_on_no_cookie_returns_none_seshcookie_rs_ac3_6() {
+        let now = fixed_time(1_000_000);
+        let mut state: SessionState<UserPayload> = SessionState::from_decrypt(None, DAY, now);
+
+        // Simulate `Session::clear()` when there was no incoming cookie.
+        state.mutated = true;
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "clear() with no incoming cookie must not emit anything: got {action:?}"
+        );
+    }
+
+    /// seshcookie-rs.AC4.3 + seshcookie-rs.AC4.4: a cookie decrypted under a
+    /// fallback key (`needs_rewrite = true`, payload unchanged) emits exactly
+    /// one `Set-Cookie` carrying the original `issued_at`. Decision table row
+    /// 5 (payload=Some + needs_rewrite + hash same → Emit, issued_at preserved).
+    /// Rotation alone must not extend session lifetime.
+    #[test]
+    fn should_rewrite_rotation_emits_with_preserved_issued_at_seshcookie_rs_ac4_3_ac4_4() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 3_600;
+        let original_issued_at = fixed_time(issued_secs);
+        let payload = sample_payload();
+        let state = state_from_valid_cookie(payload.clone(), issued_secs, 2, DAY, now);
+        assert!(
+            state.needs_rewrite,
+            "from_decrypt must set needs_rewrite for non-primary key index"
+        );
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        match action {
+            RewriteAction::Emit {
+                plaintext,
+                issued_at,
+            } => {
+                assert_eq!(
+                    issued_at, original_issued_at,
+                    "rotation-only rewrite must preserve issued_at (AC4.4)"
+                );
+                let (decoded_ts, decoded_payload) = decode_emitted(&plaintext);
+                assert_eq!(decoded_ts, original_issued_at);
+                assert_eq!(decoded_payload, payload);
+            }
+            other => panic!("expected Emit, got {other:?}"),
+        }
+    }
+
+    /// seshcookie-rs.AC8.1: with `refresh_after = None` (default), a 23h-old
+    /// session under a 24h `max_age` reads with no emission. The refresh
+    /// branch is gated on `Some(threshold)`, so passing `None` skips it
+    /// entirely; the read-only AC3.1 path takes over.
+    #[test]
+    fn should_rewrite_refresh_none_no_emission_at_23h_seshcookie_rs_ac8_1() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 23 * 3_600;
+        let state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "refresh_after=None must never trigger a refresh rewrite: got {action:?}"
+        );
+    }
+
+    /// seshcookie-rs.AC8.2: with `refresh_after = Some(1h)` and a 30-minute-old
+    /// session, the age is below the refresh threshold so no rewrite fires.
+    /// This is the "within window" half of the sliding-refresh contract.
+    #[test]
+    fn should_rewrite_refresh_within_window_no_emission_seshcookie_rs_ac8_2() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 30 * 60; // 30 minutes ago
+        let state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        let action = should_rewrite(&state, DAY, Some(HOUR), now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "age below refresh threshold must not emit: got {action:?}"
+        );
+    }
+
+    /// seshcookie-rs.AC8.3: with `refresh_after = Some(1h)`, `max_age = 24h`,
+    /// and a 2h-old session, the threshold is exceeded but the session has
+    /// not expired. Decision table row 6 (payload=Some + refresh fires →
+    /// Emit, issued_at bumped). The emitted plaintext must encode the bumped
+    /// `issued_at = now` and the unchanged payload.
+    #[test]
+    fn should_rewrite_refresh_threshold_exceeded_emits_bumped_issued_at_seshcookie_rs_ac8_3() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 2 * 3_600; // 2h ago
+        let payload = sample_payload();
+        let state = state_from_valid_cookie(payload.clone(), issued_secs, 0, DAY, now);
+
+        let action = should_rewrite(&state, DAY, Some(HOUR), now);
+
+        match action {
+            RewriteAction::Emit {
+                plaintext,
+                issued_at,
+            } => {
+                assert_eq!(
+                    issued_at, now,
+                    "refresh-fired rewrite must bump issued_at to now"
+                );
+                let (decoded_ts, decoded_payload) = decode_emitted(&plaintext);
+                assert_eq!(decoded_ts, now);
+                assert_eq!(decoded_payload, payload);
+            }
+            other => panic!("expected Emit, got {other:?}"),
+        }
+    }
+
+    /// seshcookie-rs.AC8.4: simultaneous refresh-triggered rewrite + rotation
+    /// migration produces a single emission whose `issued_at` is bumped to
+    /// `now`. Decision table row 7 (payload=Some + refresh + rotation → Emit,
+    /// issued_at bumped). Phase 3 will re-encrypt under the primary key on
+    /// emit, completing both effects in one `Set-Cookie`.
+    #[test]
+    fn should_rewrite_refresh_plus_rotation_emits_bumped_issued_at_seshcookie_rs_ac8_4() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 2 * 3_600; // 2h ago — past refresh threshold
+        let payload = sample_payload();
+        // key_idx = 1 forces `needs_rewrite = true` via the rotation branch.
+        let state = state_from_valid_cookie(payload.clone(), issued_secs, 1, DAY, now);
+        assert!(
+            state.needs_rewrite,
+            "rotation-key cookie must already carry needs_rewrite"
+        );
+
+        let action = should_rewrite(&state, DAY, Some(HOUR), now);
+
+        match action {
+            RewriteAction::Emit {
+                plaintext,
+                issued_at,
+            } => {
+                assert_eq!(
+                    issued_at, now,
+                    "simultaneous refresh+rotation must use bumped issued_at"
+                );
+                let (decoded_ts, decoded_payload) = decode_emitted(&plaintext);
+                assert_eq!(decoded_ts, now);
+                assert_eq!(decoded_payload, payload);
+            }
+            other => panic!("expected Emit, got {other:?}"),
+        }
+    }
+
+    /// seshcookie-rs.AC8.5: a 25h-old session under `max_age = 24h` is
+    /// rejected as expired even when `refresh_after = Some(1h)` is set. The
+    /// expired branch of `from_decrypt` strips `payload`, so `should_rewrite`
+    /// runs the Delete branch (decision table row 1) — refresh never gets a
+    /// chance to fire.
+    #[test]
+    fn should_rewrite_25h_old_with_refresh_returns_delete_seshcookie_rs_ac8_5() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 25 * 3_600;
+        let state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        // Sanity: from_decrypt should already have parked us at the expired
+        // shape, ahead of the should_rewrite call.
+        assert!(state.payload.is_none(), "expired cookie must drop payload");
+        assert!(
+            state.original_plaintext_hash.is_some(),
+            "expired cookie must record hash for the delete path"
+        );
+
+        let action = should_rewrite(&state, DAY, Some(HOUR), now);
+
+        assert!(
+            matches!(action, RewriteAction::Delete),
+            "expired session must return Delete regardless of refresh policy: got {action:?}"
+        );
+    }
+
+    /// Decision table row 8 (payload=Some, no prior cookie, handler called
+    /// `insert`): a brand-new session emits exactly one `Set-Cookie` whose
+    /// `issued_at = now`. The candidate plaintext must encode `now` and the
+    /// payload bytes.
+    #[test]
+    fn should_rewrite_new_session_from_insert_emits_with_now_issued_at() {
+        let now = fixed_time(1_000_000);
+        let mut state: SessionState<UserPayload> = SessionState::from_decrypt(None, DAY, now);
+
+        // Simulate `Session::insert(payload)` on a request without a cookie.
+        let payload = sample_payload();
+        state.payload = Some(payload.clone());
+        state.mutated = true;
+
+        let action = should_rewrite(&state, DAY, None, now);
+
+        match action {
+            RewriteAction::Emit {
+                plaintext,
+                issued_at,
+            } => {
+                assert_eq!(issued_at, now, "new session must use now as issued_at");
+                let (decoded_ts, decoded_payload) = decode_emitted(&plaintext);
+                assert_eq!(decoded_ts, now);
+                assert_eq!(decoded_payload, payload);
+            }
+            other => panic!("expected Emit, got {other:?}"),
+        }
+    }
+
+    // --- should_rewrite: edge cases for branch coverage -------------------------
+
+    /// Refresh threshold equality: at exactly `age == threshold`, the refresh
+    /// branch's strict `age > threshold` does not fire. Pins the boundary
+    /// behavior described in the implementation notes.
+    #[test]
+    fn should_rewrite_refresh_at_exact_threshold_does_not_fire() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 3_600; // exactly 1h ago
+        let state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        let action = should_rewrite(&state, DAY, Some(HOUR), now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "age == threshold must not fire refresh: got {action:?}"
+        );
+    }
+
+    /// Refresh + max_age equality: at exactly `age == max_age`, the strict
+    /// `age < max_age` blocks refresh and `from_decrypt`'s strict `now >
+    /// expiry` keeps the session valid. Net result: no emission.
+    #[test]
+    fn should_rewrite_refresh_at_exact_max_age_does_not_fire() {
+        let now = fixed_time(1_000_000);
+        let issued_secs = 1_000_000 - 24 * 3_600;
+        let state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        // The session is still valid at the boundary (from_decrypt allows it),
+        // but refresh is gated on `age < max_age` strictly.
+        assert!(state.payload.is_some());
+
+        let action = should_rewrite(&state, DAY, Some(HOUR), now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "age == max_age must not fire refresh: got {action:?}"
+        );
+    }
+
+    /// `now` earlier than the cookie's `issued_at` means
+    /// `now.duration_since(issued_at)` returns `Err`. The refresh branch
+    /// silently skips, leaving only the hash-compare suppression to act.
+    /// This guards against negative-age sessions emitted by clock skew or a
+    /// fixture that mistakenly puts `issued_at` in the future.
+    #[test]
+    fn should_rewrite_now_before_issued_at_skips_refresh() {
+        let now = fixed_time(1_000_000);
+        // Cookie issued in the future relative to `now`.
+        let issued_secs = 1_000_000 + 3_600;
+        let state = state_from_valid_cookie(sample_payload(), issued_secs, 0, DAY, now);
+
+        let action = should_rewrite(&state, DAY, Some(HOUR), now);
+
+        assert!(
+            matches!(action, RewriteAction::None),
+            "now < issued_at must skip refresh and not emit: got {action:?}"
         );
     }
 }
