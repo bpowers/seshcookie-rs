@@ -13,19 +13,16 @@ pub(crate) const MIN_KEY_BYTES: usize = 16;
 
 /// Length, in bytes, of the AEAD key derived from any IKM. Equals the
 /// ChaCha20-Poly1305 key length expected by `ring::aead::CHACHA20_POLY1305`.
-#[allow(dead_code)] // Consumed by the AEAD module added in Task 3.
 pub(crate) const DERIVED_KEY_LEN: usize = 32;
 
 /// Fixed HKDF salt context. The AEAD layer hashes these bytes to SHA-256 to obtain a
 /// 32-byte salt, providing domain separation between this crate and any other user of
 /// HKDF-SHA256 with the same input keying material.
-#[allow(dead_code)] // Consumed by the AEAD module added in Task 3.
 pub(crate) const HKDF_SALT_CONTEXT: &[u8] = b"seshcookie-rs-v1-salt";
 
 /// HKDF info parameter. Binds the derived key to this crate's wire-format version and
 /// the chosen AEAD algorithm so that material derived for one purpose cannot be
 /// substituted for another.
-#[allow(dead_code)] // Consumed by the AEAD module added in Task 3.
 pub(crate) const HKDF_INFO: &[u8] = b"seshcookie-rs v1 ChaCha20-Poly1305 session";
 
 /// Ordered list of input keying material (IKM) for AEAD derivation: a primary secret
